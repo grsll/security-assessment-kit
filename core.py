@@ -17,10 +17,86 @@ console = Console()
 
 _LOCK = threading.Lock()
 SOFT404 = {"active": False, "len": 0, "sig": ""}
-RATE = {"delay": 0.0, "jitter": 0.0, "_last": 0.0}
+RATE = {"delay": 0.0, "jitter": 0.0, "_last": 0.0, "429_streak": 0, "adaptive_warned": False}
 EXTRA_HEADERS = {}
 TOKENS = {"a": None, "b": None}
 PROFILE = {"name": "generic"}
+EXCLUDE_RES = []
+SCOPE_RES = []
+CUSTOM_WORDLIST = []
+_AUTH_STATE = {"had_auth": False, "401_streak": 0, "warned": False}
+
+
+def set_custom_wordlist(path):
+    CUSTOM_WORDLIST.clear()
+    if not path:
+        return 0
+    from pathlib import Path
+    p = Path(path)
+    if not p.exists():
+        return 0
+    seen = set()
+    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        w = ln.strip()
+        if w and not w.startswith("#") and w not in seen:
+            seen.add(w)
+            CUSTOM_WORDLIST.append(w)
+    return len(CUSTOM_WORDLIST)
+
+
+def get_custom_wordlist():
+    return list(CUSTOM_WORDLIST)
+
+
+def reset_run_state():
+    with _LOCK:
+        FINDINGS.clear()
+        LOG_LINES.clear()
+        TESTS["n"] = 0
+        MODULE_TESTS.clear()
+        CURRENT_MODULE["name"] = "init"
+        SOFT404.update({"active": False, "len": 0, "sig": ""})
+        RATE.update({"429_streak": 0, "adaptive_warned": False})
+        _AUTH_STATE.update({"had_auth": False, "401_streak": 0, "warned": False})
+
+
+def _compile_patterns(patterns):
+    out = []
+    for p in (patterns or []):
+        p = (p or "").strip()
+        if not p:
+            continue
+        try:
+            out.append(re.compile(p, re.I))
+        except re.error:
+            out.append(re.compile(re.escape(p), re.I))
+    return out
+
+
+def set_excludes(patterns):
+    EXCLUDE_RES.clear()
+    EXCLUDE_RES.extend(_compile_patterns(patterns))
+
+
+def set_scope(patterns):
+    SCOPE_RES.clear()
+    SCOPE_RES.extend(_compile_patterns(patterns))
+
+
+def in_scope(url):
+    if not SCOPE_RES or not url:
+        return True
+    return any(rx.search(url) for rx in SCOPE_RES)
+
+
+def is_excluded(url):
+    if not url:
+        return False
+    if EXCLUDE_RES and any(rx.search(url) for rx in EXCLUDE_RES):
+        return True
+    if SCOPE_RES and not any(rx.search(url) for rx in SCOPE_RES):
+        return True
+    return False
 
 
 def set_rate(delay=0.0, jitter=0.0):
@@ -88,6 +164,29 @@ def is_soft404(resp, tolerance=0.08):
     if base and abs(n - base) <= max(64, base * tolerance):
         return True
     return bool(SOFT404["sig"] and SOFT404["sig"] in (resp.text or "")[:4000])
+
+
+_WAF_HINTS = (
+    ("cloudflare", ("ray id", "attention required", "sorry, you have been blocked")),
+    ("mod_security", ("not acceptable", "modsecurity", "mod_security")),
+    ("akamai", ("reference #", "access denied")),
+    ("incapsula", ("incident id", "powered by incapsula")),
+    ("sucuri", ("sucuri website firewall", "access denied")),
+)
+
+
+def is_waf_block(resp, base_code=200, base_text=""):
+    """True bila respons merupakan halaman blokir WAF/CDN, bukan evaluasi aplikasi."""
+    if resp is None:
+        return False
+    if resp.status_code in (403, 406, 429, 503) and base_code < 400:
+        return True
+    low = (resp.text or "")[:8000].lower()
+    base_low = (base_text or "")[:8000].lower()
+    for vendor, markers in _WAF_HINTS:
+        if vendor in low and any(m in low for m in markers) and vendor not in base_low:
+            return True
+    return False
 
 VERSION = "3.0"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -252,17 +351,62 @@ def make_session(timeout=10, proxy=None, pool=40, delay=0.0, jitter=0.0, headers
     return s
 
 
-def req(session, url, method="GET", allow_redirects=True, timeout=10, **kw):
+def req(session, url, method="GET", allow_redirects=True, timeout=10, retries=2, **kw):
+    if is_excluded(url):
+        return None
     tick()
     if EXTRA_HEADERS:
         hdrs = dict(kw.pop("headers", None) or {})
         for k, v in EXTRA_HEADERS.items():
             hdrs.setdefault(k, v)
         kw["headers"] = hdrs
-    try:
-        return session.request(method, url, allow_redirects=allow_redirects, timeout=timeout, **kw)
-    except Exception:
-        return None
+    has_auth = bool(
+        TOKENS.get("a")
+        or (getattr(session, "headers", None) or {}).get("Authorization")
+        or (getattr(session, "headers", None) or {}).get("Cookie")
+    )
+    if has_auth:
+        _AUTH_STATE["had_auth"] = True
+    r = None
+    for attempt in range(retries + 1):
+        if RATE.get("delay", 0.0) > 0:
+            _throttle()
+        try:
+            r = session.request(method, url, allow_redirects=allow_redirects, timeout=timeout, **kw)
+        except Exception:
+            return None
+        if r.status_code == 429:
+            with _LOCK:
+                RATE["429_streak"] = RATE.get("429_streak", 0) + 1
+                if RATE["429_streak"] >= 3:
+                    new_d = min(max(RATE.get("delay", 0.0) * 1.5, 0.25), 5.0)
+                    if new_d > RATE.get("delay", 0.0):
+                        RATE["delay"] = round(new_d, 2)
+                        if not RATE.get("adaptive_warned"):
+                            RATE["adaptive_warned"] = True
+                            log(f"[!] 429 berulang: adaptive backoff aktif (delay={RATE['delay']}s)", "yellow")
+        elif r.status_code < 400:
+            with _LOCK:
+                RATE["429_streak"] = 0
+        if r.status_code in (429, 503) and attempt < retries:
+            import time as _t
+            ra = r.headers.get("Retry-After")
+            try:
+                wait = min(float(ra), 3.0) if ra else 0.4 * (attempt + 1)
+            except (TypeError, ValueError):
+                wait = 0.4 * (attempt + 1)
+            _t.sleep(max(0.1, wait))
+            continue
+        break
+    if r is not None and _AUTH_STATE["had_auth"]:
+        if r.status_code == 401:
+            _AUTH_STATE["401_streak"] += 1
+            if _AUTH_STATE["401_streak"] >= 8 and not _AUTH_STATE["warned"]:
+                _AUTH_STATE["warned"] = True
+                log("[!] Peringatan: 401 berulang saat authenticated scan — token/cookie mungkin kedaluwarsa", "yellow")
+        elif r.status_code < 400:
+            _AUTH_STATE["401_streak"] = 0
+    return r
 
 
 def get_params(url):

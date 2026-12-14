@@ -135,11 +135,12 @@ def discover_api(root, session, threads=30, timeout=8):
 def check_xff_ratelimit(root, session, timeout=10):
     targets = ["/api/auth/me", "/api/me", "/api/user", "/api/profile", "/api/auth/login"]
     chosen = None
+    from core import is_soft404
     for p in targets:
         tick()
         try:
             r = session.get(root + p, timeout=timeout, verify=False)
-            if r is not None and r.status_code != 404:
+            if r is not None and r.status_code not in (404, 403) and not is_soft404(r):
                 chosen = p
                 break
         except Exception:
@@ -179,6 +180,19 @@ def check_xff_ratelimit(root, session, timeout=10):
         except Exception:
             pass
 
+    base_blocked = 0
+    for _ in range(15):
+        tick()
+        try:
+            r = session.get(root + chosen, headers={"X-Forwarded-For": "1.2.3.4"}, timeout=timeout, verify=False)
+            if r is not None and r.status_code == 429:
+                base_blocked += 1
+        except Exception:
+            break
+    if base_blocked == 0:
+        log(f"XFF rate-limit: {chosen} tidak memicu 429 pada baseline", "green")
+        return False
+
     no_limit = 0
     for i in range(1, 16):
         tick()
@@ -189,7 +203,7 @@ def check_xff_ratelimit(root, session, timeout=10):
         except Exception:
             break
     if no_limit >= 14:
-        add_finding("MEDIUM", "Rate-limit di-bypass via X-Forwarded-For", f"15 request dengan XFF unik, 0 diblokir di {chosen} -> brute-force terbuka", chosen)
+        add_finding("MEDIUM", "Rate-limit di-bypass via X-Forwarded-For", f"Baseline diblokir ({base_blocked}/15), namun 15 request XFF unik lolos di {chosen}", chosen)
         return True
     log("XFF rate-limit: tidak terdeteksi", "green")
     return False

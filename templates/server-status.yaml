@@ -1,0 +1,17 @@
+id: apache-server-status
+name: Apache server-status terekspos
+severity: MEDIUM
+remediation: Batasi akses /server-status hanya ke localhost atau IP admin.
+requests:
+  - method: GET
+    path:
+      - /server-status
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "Apache Server Status"
+          - "Server Version"

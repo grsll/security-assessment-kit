@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vulnex"
+version = "3.0.0"
+description = "VULNEX — Web vulnerability scanner + exploit engine (TUI)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.28",
+    "rich>=13.0",
+    "urllib3>=1.26",
+    "textual>=0.80",
+]
+
+[project.scripts]
+vulnex = "vulnex:main"
+celah = "vulnex:main"
+
+[tool.setuptools]
+py-modules = [
+    "vulnex", "celah", "core", "recon", "checks", "checks_extra",
+    "api", "authz", "brute", "framework", "adaptive", "crawler",
+    "wayharvest", "exploit", "oob", "crypto", "race", "cve",
+    "cache", "sarif", "smuggling", "tui", "tui_app", "data",
+    "guides", "guides_api", "js_analyzer", "req_import", "checkpoint",
+    "templates", "store", "browser_dom", "async_engine",
+]

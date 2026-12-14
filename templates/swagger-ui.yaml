@@ -1,0 +1,21 @@
+id: swagger-ui-exposed
+name: Swagger / OpenAPI UI publik
+severity: INFO
+remediation: Pertimbangkan pembatasan akses dokumentasi API internal di production.
+requests:
+  - method: GET
+    path:
+      - /swagger-ui.html
+      - /swagger-ui/index.html
+      - /api/docs
+      - /docs
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: or
+        words:
+          - "SwaggerUIBundle"
+          - "swagger-ui"
+          - "Redoc.init"

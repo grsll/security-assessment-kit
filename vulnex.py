@@ -11,10 +11,9 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 from rich import box
-from rich.console import Console, Group
+from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
-from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 from rich.text import Text
 
@@ -22,16 +21,33 @@ from core import (
     FINDINGS, LOG_LINES, MODULE_TESTS, SEV_BADGE, SEV_COLOR, SEV_ORDER, SEV_SHORT,
     TESTS, VERSION, badge, console,
     add_finding, get_params, log, make_session, merge_findings, normalize_url,
-    set_module, set_profile, set_rate, set_tokens, tick,
+    reset_run_state, set_custom_wordlist, set_excludes, set_module, set_profile,
+    set_rate, set_scope, set_tokens, tick,
+)
+from tui import (
+    banner,
+    build_dashboard,
+    build_report_table,
+    counts_inline,
+    exploit_panels,
+    exploit_table,
+    footer,
+    render_compare_table,
+    render_modules_table,
+    severity_bar,
+    severity_counts,
+    splash,
 )
 import recon
 import checks
+import checks_extra
 import api
 import authz
 import brute as brute_mod
 import framework
 import adaptive
 import crawler as crawler_mod
+import wayharvest as wh_mod
 import exploit as exploit_mod
 import oob as oob_mod
 import crypto as crypto_mod
@@ -40,18 +56,52 @@ import cve as cve_mod
 import cache as cache_mod
 import sarif as sarif_mod
 import smuggling as smuggle_mod
+import js_analyzer as js_mod
+import req_import as req_imp
+import checkpoint as ckpt_mod
+import templates as tpl_mod
+import store as store_mod
+import browser_dom as dom_mod
 from pathlib import Path
 
 
+def _wayfindings(wh):
+    """Findings dari hasil harvest arsip."""
+    if not isinstance(wh, dict):
+        return
+    inter = wh.get("interesting") or []
+    if inter:
+        sample = ", ".join(inter[:6])
+        add_finding("MEDIUM", "Path sensitif ter-arsip (Wayback/CC)",
+                    f"{len(inter)} path menarik pernah diarsipkan: {sample}",
+                    "", confidence="suspected",
+                    proof={"count": len(inter), "sample": inter[:20]})
+    sec = wh.get("secrets") or []
+    if sec:
+        add_finding("HIGH", "Secret ter-ekspos di URL ter-arsip",
+                    f"{len(sec)} URL arsip membawa parameter rahasia "
+                    f"({', '.join(sorted({x['param'] for x in sec})[:8])})",
+                    "", confidence="suspected",
+                    proof={"count": len(sec), "sample": sec[:10]})
+    subs = wh.get("subdomains") or []
+    if subs:
+        add_finding("LOW", "Subdomain dari arsip",
+                    f"{len(subs)} subdomain terlihat di arsip: " + ", ".join(subs[:8]),
+                    "", confidence="confirmed", proof={"subdomains": subs[:50]})
+
+
 def _tkpath():
+    cwd_tk = Path(".workdir") / "token.txt"
+    if cwd_tk.exists():
+        return cwd_tk
     return Path(__file__).resolve().parent / ".workdir" / "token.txt"
 
 
 SHOW_GUIDES = {"on": False}
 
-ALL_MODULES = ["subdomain", "ports", "dirs", "sensitive", "crawl", "inj", "misconfig",
+ALL_MODULES = ["subdomain", "ports", "dirs", "sensitive", "crawl", "js", "templates", "inj", "misconfig",
                "api", "abuse", "authz", "framework", "adaptive", "enum", "s3", "wp",
-               "crypto", "race", "cache", "cve", "smuggle", "oob", "brute"]
+               "crypto", "race", "cache", "cve", "smuggle", "oob", "brute", "extra"]
 
 
 def want(opts, name):
@@ -62,7 +112,9 @@ def want(opts, name):
 
 
 def stage(msg):
-    if getattr(stage, "quiet", False):
+    if getattr(stage, "silent", False):
+        log(f"==> {msg}", "bold white")
+    elif getattr(stage, "quiet", False):
         console.print(f"[dim]==> {msg}[/dim]")
     else:
         log(f"==> {msg}", "bold white")
@@ -79,86 +131,7 @@ class _NullLive:
         pass
 
 
-def banner(url, opts=None):
-    head = Text()
-    head.append(" VULNEX ", style="bold white on cyan")
-    head.append(f"  v{VERSION}", style="bold cyan")
-    head.append("   web vulnerability scanner + exploit engine", style="dim")
-
-    info = Table.grid(padding=(0, 2))
-    info.add_column(style="cyan", no_wrap=True, width=8)
-    info.add_column(overflow="fold")
-    info.add_row("target", f"[bold]{url}[/]")
-    modes = []
-    if getattr(opts, "safe", False):
-        modes.append("[green]safe[/]")
-    if getattr(opts, "only_vuln", False):
-        modes.append("[cyan]only-vuln[/]")
-    if getattr(opts, "token", None):
-        modes.append("[magenta]token[/]")
-    if getattr(opts, "proxy", None):
-        modes.append("[magenta]proxy[/]")
-    if getattr(opts, "rate", 0):
-        modes.append(f"[magenta]rate {opts.rate}s[/]")
-    if modes:
-        info.add_row("mode", " · ".join(modes))
-    return Panel(Group(head, info), box=box.ROUNDED, border_style="cyan",
-                 padding=(0, 1), title="[dim]recon · vuln · exploit[/dim]",
-                 title_align="right")
-
-
-def severity_bar(counts, width=36):
-    order = [("CRITICAL", "red"), ("HIGH", "dark_red"), ("MEDIUM", "yellow"),
-             ("LOW", "blue"), ("INFO", "cyan")]
-    total = sum(counts.values()) or 1
-    parts = []
-    for sev, col in order:
-        n = counts.get(sev, 0)
-        if n:
-            seg = max(1, round(n / total * width))
-            parts.append(f"[{col}]{'━' * seg}[/{col}]")
-    return "".join(parts) or "[green]━ bersih[/green]"
-
-
-def counts_inline(counts):
-    return "  ".join(
-        f"[dim]{SEV_SHORT[k]}[/] [bold]{counts.get(k, 0)}[/]"
-        for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"))
-
-
-def build_dashboard(url, stage_name, pct, elapsed=None):
-    counts = severity_counts(merged=True)
-    st = Table.grid(padding=(0, 1))
-    st.add_column(style="cyan", no_wrap=True, width=7)
-    st.add_column()
-    st.add_row("stage", f"[bold yellow]{stage_name}[/]")
-    st.add_row("found", counts_inline(counts))
-    st.add_row("tests", f"[bold]{TESTS['n']}[/] [dim]pemeriksaan[/]"
-               + (f"  ·  [bold]{elapsed:.1f}s[/]" if elapsed is not None else ""))
-    prog = Progress(SpinnerColumn(style="cyan"),
-                    TextColumn("[dim]{task.percentage:>3.0f}%[/]"),
-                    BarColumn(complete_style="cyan", finished_style="green",
-                              pulse_style="cyan"),
-                    expand=True)
-    prog.add_task(stage_name, total=100, completed=pct)
-    left = Panel(Group(st, prog), title="[bold]STATUS[/bold]",
-                 border_style="cyan", padding=(0, 1))
-
-    lg = Table.grid(padding=(0, 0))
-    lg.add_column(overflow="ellipsis", no_wrap=True)
-    for t in LOG_LINES[-11:]:
-        lg.add_row(t)
-    right = Panel(lg, title="[bold]AKTIVITAS[/bold]",
-                  border_style="dim", padding=(0, 1))
-
-    grid = Table.grid(expand=True, padding=(0, 1))
-    grid.add_column(width=52)
-    grid.add_column()
-    grid.add_row(left, right)
-    return grid
-
-
-def run_scan(url, opts):
+def run_scan(url, opts, on_progress=None):
     url = normalize_url(url)
     host = urlparse(url).hostname
     if not host:
@@ -185,6 +158,17 @@ def run_scan(url, opts):
             pass
     if tok:
         hdrs["Authorization"] = "Bearer " + tok
+    imported_reqs = []
+    if getattr(opts, "request", None):
+        try:
+            imported_reqs = req_imp.load_requests(opts.request)
+            if imported_reqs and not hdrs:
+                for k, v in (imported_reqs[0].get("headers") or {}).items():
+                    if k.lower() not in ("user-agent", "accept-encoding", "connection"):
+                        hdrs.setdefault(k, v)
+            log(f"[+] import {len(imported_reqs)} request dari {opts.request}", "cyan")
+        except Exception as exc:
+            log(f"[!] gagal import request {opts.request}: {exc}", "yellow")
     if hdrs:
         log(f"[+] {len(hdrs)} header tambahan aktif", "cyan")
     if getattr(opts, "rate", 0):
@@ -194,7 +178,20 @@ def run_scan(url, opts):
                            pool=max(40, opts.threads), delay=getattr(opts, "rate", 0.0),
                            jitter=getattr(opts, "jitter", 0.0), headers=hdrs)
     set_tokens(tok, getattr(opts, "token_admin", None))
+    set_excludes(getattr(opts, "exclude", None))
+    set_scope(getattr(opts, "scope", None))
+    if getattr(opts, "wordlist", None):
+        wn = set_custom_wordlist(opts.wordlist)
+        if wn:
+            log(f"[+] custom wordlist dimuat: {wn} entri dari {opts.wordlist}", "cyan")
     set_profile(getattr(opts, "profile", "generic"))
+    completed_stages = set()
+    if getattr(opts, "resume", False):
+        ck = ckpt_mod.load_checkpoint(url)
+        if ck:
+            completed_stages = set(ck.get("completed") or [])
+            ckpt_mod.restore_findings(ck.get("findings") or [])
+            log(f"[+] resume checkpoint: {len(completed_stages)} tahap, {len(FINDINGS)} temuan dipulihkan", "cyan")
     if getattr(opts, "profile", "generic") != "generic":
         log(f"[+] profil wordlist: {opts.profile}", "cyan")
     oob = None
@@ -203,6 +200,7 @@ def run_scan(url, opts):
         if not oob.register():
             oob = None
     stage.quiet = getattr(opts, "quiet", False)
+    stage.silent = on_progress is not None
     scan_start = time.time()
     step = 0
     total_steps = 14
@@ -219,12 +217,22 @@ def run_scan(url, opts):
     if getattr(opts, "oob", False):
         total_steps += 1
 
-    with (live := (_NullLive() if getattr(opts, "quiet", False) else Live(build_dashboard(url, "INIT", 0), console=console, refresh_per_second=8))):
+    with (live := (_NullLive() if getattr(opts, "quiet", False) else Live(build_dashboard(url, "INIT", 0, 0.0), console=console, refresh_per_second=8))):
 
         def prog(name):
             nonlocal step
             step += 1
-            live.update(build_dashboard(url, name, int(step / total_steps * 100)))
+            pct = int(step / total_steps * 100)
+            live.update(build_dashboard(url, name, pct, time.time() - scan_start))
+            if on_progress is not None:
+                on_progress(name, pct)
+
+        def _mark_done(name):
+            completed_stages.add(name)
+            try:
+                ckpt_mod.save_checkpoint(url, completed_stages, FINDINGS)
+            except Exception:
+                pass
 
         stage("RECON: headers, fingerprint, html, host-header")
         resp = recon.check_security_headers(url, session)
@@ -242,39 +250,75 @@ def run_scan(url, opts):
             crypto_mod.analyze_tls(host, timeout=opts.timeout)
             crypto_mod.check_weak_hash_usage(crypto_mod.collect_js_texts(url, session, timeout=opts.timeout))
             prog("CRYPTO")
+        set_module("recon")
         recon.check_tor_like_404(url, session)
         if prof.get("html"):
             recon.check_upload_forms(url, session)
         prog("HEADERS")
 
         domain = urlparse(url).hostname
-        if "." in domain and want(opts, "subdomain"):
+        if "." in domain and want(opts, "subdomain") and "SUBDOMAINS" not in completed_stages:
             stage("SUBDOMAIN ENUM")
+            set_module("subdomain")
             recon.subdomain_enum(domain)
+            _mark_done("SUBDOMAINS")
             prog("SUBDOMAINS")
 
-        if opts.ports and want(opts, "ports"):
+        if opts.ports and want(opts, "ports") and "PORTS" not in completed_stages:
             stage("PORT SCAN + BANNER/PROTOCOL PROBE")
+            set_module("ports")
             recon.port_scan(domain, threads=250)
+            _mark_done("PORTS")
             prog("PORTS")
 
-        if opts.sensitive and want(opts, "sensitive"):
+        if opts.sensitive and want(opts, "sensitive") and "SENSITIVE" not in completed_stages:
             stage("SENSITIVE FILES + BACKUP GENERATION")
+            set_module("sensitive")
             recon.scan_sensitive(root, session, threads=opts.threads)
+            _mark_done("SENSITIVE")
             prog("SENSITIVE")
 
-        if opts.dirs and want(opts, "dirs"):
+        if opts.dirs and want(opts, "dirs") and "DIRECTORIES" not in completed_stages:
             stage("DIRECTORY BRUTEFORCE")
+            set_module("dirs")
             recon.dir_bruteforce(root, session, threads=opts.threads, limit=opts.dir_limit)
+            _mark_done("DIRECTORIES")
             prog("DIRECTORIES")
 
         if opts.vuln:
             api_endpoints, all_eps, targets, crawl_data, openapi_doc = [], [], [], {}, None
             if want(opts, "crawl"):
                 stage("CRAWL + PARAM MINER + OPENAPI")
+                wh_data = None
+                if getattr(opts, "wh_file", None):
+                    try:
+                        wh_data = wh_mod.load(opts.wh_file)
+                        log(f"Wayharvest: muat {opts.wh_file} -> "
+                            f"{len(wh_data.get('urls') or [])} URL", "cyan")
+                        _wayfindings(wh_data)
+                    except Exception as exc:
+                        log(f"Wayharvest: gagal muat {opts.wh_file}: {exc}", "red")
+                elif getattr(opts, "wayharvest", False):
+                    stage("WAYHARVEST: WAYBACK + COMMONCRAWL")
+                    wh_data = wh_mod.harvest(domain, limit=opts.wh_limit,
+                                             timeout=max(opts.timeout * 3, 45),
+                                             quiet=True)
+                    host = urlparse(url).netloc.replace(":", "_")
+                    out = Path(".workdir/wayharvest") / f"{host}_{time.strftime('%Y%m%d_%H%M%S')}.json"
+                    wh_mod.save(wh_data, out)
+                    log(f"Wayharvest: {len(wh_data.get('urls') or [])} URL, "
+                        f"{len(wh_data.get('params') or [])} param, "
+                        f"{len(wh_data.get('interesting') or [])} path menarik -> {out}", "cyan")
+                    _wayfindings(wh_data)
+                    prog("WAYHARVEST")
                 openapi_doc = crawler_mod.parse_openapi(root, session, timeout=opts.timeout)
                 targets, crawl_data = crawler_mod.injection_targets(
-                    root, session, url, openapi=openapi_doc, timeout=opts.timeout)
+                    root, session, url, openapi=openapi_doc, timeout=opts.timeout,
+                    extra=wh_data)
+                if imported_reqs:
+                    for ir in imported_reqs:
+                        for pname, pval, pkind in ir.get("params") or []:
+                            targets.insert(0, {"url": ir["url"], "param": pname, "kind": pkind})
                 prog("CRAWL")
 
             if oob:
@@ -290,8 +334,34 @@ def run_scan(url, opts):
                 all_eps = list(dict.fromkeys(api_endpoints + harvested))
                 prog("API DISCOVERY")
 
+            if want(opts, "js"):
+                stage("JS BUNDLE & SOURCE MAP ANALYZER")
+                js_res = js_mod.scan_js_bundles(
+                    root, session,
+                    page_html=resp.text if resp is not None else "",
+                    crawl_pages=crawl_data.get("pages") if isinstance(crawl_data, dict) else None,
+                    extra_wh=wh_data if want(opts, "crawl") else None,
+                    timeout=opts.timeout,
+                )
+                if js_res.get("endpoints"):
+                    all_eps = list(dict.fromkeys(all_eps + js_res["endpoints"]))
+                _mark_done("JS")
+                prog("JS")
+
+            if getattr(opts, "browser", False) and want(opts, "crawl"):
+                stage("BROWSER DOM / SPA ANALYZER")
+                dom_res = dom_mod.crawl_spa(
+                    url, session=session,
+                    page_html=resp.text if resp is not None else "",
+                    timeout=max(opts.timeout, 15),
+                )
+                if dom_res.get("endpoints"):
+                    all_eps = list(dict.fromkeys(all_eps + dom_res["endpoints"]))
+                prog("BROWSER-DOM")
+
             if want(opts, "inj"):
                 stage("VULN: SQLi / XSS / LFI")
+                set_module("inj")
                 checks.check_sqli(url, session)
                 checks.check_xss(url, session)
                 checks.check_lfi(url, session)
@@ -299,7 +369,7 @@ def run_scan(url, opts):
 
             if want(opts, "inj"):
                 stage("VULN: propagasi param ke injeksi")
-                _hit = {"sqli": False, "xss": False, "ssti": False}
+                _hit = {"sqli": False, "xss": False, "ssti": False, "lfi": False, "cmdi": False, "ssrf": False}
                 for t in targets[:10]:
                     _base = t["url"].split("?")[0]
                     bu = checks.inject_query(_base, get_params(t["url"]), t["param"], "1")
@@ -309,8 +379,15 @@ def run_scan(url, opts):
                         _hit["xss"] = checks.check_xss(bu, session)
                     if not _hit["ssti"]:
                         _hit["ssti"] = checks.check_ssti(bu, session)
+                    if not _hit["lfi"]:
+                        _hit["lfi"] = checks.check_lfi(bu, session)
+                    if not _hit["cmdi"]:
+                        _hit["cmdi"] = checks.check_cmdi(bu, session)
+                    if not _hit["ssrf"]:
+                        _hit["ssrf"] = checks.check_ssrf(bu, session)
                     if all(_hit.values()):
                         break
+                checks.check_post_injection(targets, session, timeout=opts.timeout, safe=getattr(opts, "safe", False))
                 prog("PROPAGATION")
 
             if want(opts, "inj"):
@@ -434,6 +511,17 @@ def run_scan(url, opts):
                 api.check_error_fingerprint(root, session)
                 prog("S3/ERROR")
 
+            if want(opts, "extra"):
+                stage("EXTRA: Mass Assignment / Prototype Pollution / OAuth2 / WS")
+                checks_extra.check_mass_assignment(root, all_eps, session, timeout=opts.timeout,
+                                                   safe=getattr(opts, "safe", False))
+                checks_extra.check_prototype_pollution(root, targets, session, timeout=opts.timeout,
+                                                       safe=getattr(opts, "safe", False))
+                checks_extra.check_oauth_oidc(root, session, timeout=opts.timeout)
+                checks_extra.check_websocket(root, session, pages=crawl_data.get("pages") if isinstance(crawl_data, dict) else None,
+                                             timeout=min(opts.timeout, 5))
+                prog("EXTRA")
+
             if want(opts, "wp"):
                 stage("VULN: basic-auth brute + WordPress")
                 set_module("auth-wordpress")
@@ -442,6 +530,17 @@ def run_scan(url, opts):
                 if "wp-content" in body or "wp-includes" in body or "wordpress" in body.lower():
                     checks.check_wp(root, session)
                 prog("AUTH/WORDPRESS")
+
+            if want(opts, "templates"):
+                builtin_tpl = Path(__file__).resolve().parent / "templates"
+                tpl_src = getattr(opts, "templates", None)
+                if builtin_tpl.exists() or tpl_src:
+                    stage("TEMPLATES: rule deklaratif")
+                    if builtin_tpl.exists():
+                        tpl_mod.run_templates(root, session, builtin_tpl, timeout=opts.timeout)
+                    if tpl_src:
+                        tpl_mod.run_templates(root, session, tpl_src, timeout=opts.timeout)
+                    prog("TEMPLATES")
 
             if getattr(opts, "brute", False) and not getattr(opts, "safe", False):
                 stage("BRUTE-FORCE LOGIN")
@@ -455,192 +554,19 @@ def run_scan(url, opts):
             oob.close()
             prog("OOB-WAIT")
 
+        try:
+            ckpt_mod.save_checkpoint(url, completed_stages, FINDINGS, done=True)
+        except Exception:
+            pass
         elapsed = time.time() - scan_start
         live.update(build_dashboard(url, "SELESAI", 100, elapsed))
 
     return url, elapsed
 
 
-def severity_counts(merged=False):
-    c = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
-    src = merge_findings() if merged else FINDINGS
-    for f in src:
-        c[f["sev"]] = c.get(f["sev"], 0) + 1
-    return c
-
-
-def _fit(widths, avail, minimum=8):
-    """Skalakan bobot kolom agar pas di `avail` (hindari collapse rich)."""
-    total = sum(widths)
-    if total <= 0:
-        return widths
-    out = [max(minimum, int(w / total * avail)) for w in widths]
-    while sum(out) > avail:
-        i = out.index(max(out))
-        if out[i] <= minimum:
-            break
-        out[i] -= 1
-    return out
-
-
-def build_report_table():
-    rows = sorted(merge_findings(),
-                  key=lambda x: (SEV_ORDER.get(x["sev"], 9),
-                                 0 if x.get("confidence") == "confirmed" else 1,
-                                 x["title"]))
-    W = console.width
-    fixed = 3 + 6 + 2            # #, SEV, OK
-    overhead = fixed + (3 * 2) + 4
-    avail = max(24, W - overhead)
-
-    if W >= 106:
-        ratios = [28, 40, 28]
-        names = ["TEMUAN", "DETAIL", "LOKASI"]
-    elif W >= 76:
-        ratios = [46, 54]
-        names = ["TEMUAN", "LOKASI"]
-    else:
-        ratios = [100]
-        names = ["TEMUAN"]
-    widths = _fit(ratios, avail)
-
-    tbl = Table(box=box.SIMPLE_HEAD, header_style="bold cyan", expand=False,
-                padding=(0, 1), show_edge=False, pad_edge=False,
-                title=f"[bold]HASIL TEMUAN[/]  [dim]{len(rows)} temuan · {TESTS['n']} tes[/]",
-                title_justify="left")
-    tbl.add_column("#", width=3, justify="right", style="dim", no_wrap=True)
-    tbl.add_column("SEV", width=6, no_wrap=True)
-    tbl.add_column("OK", width=2, justify="center", no_wrap=True)
-    for name, w in zip(names, widths):
-        tbl.add_column(name, width=w, no_wrap=True, overflow="ellipsis")
-
-    for i, f in enumerate(rows, 1):
-        title = f["title"] + (f" (x{f['count']})" if f.get("count", 1) > 1 else "")
-        conf = "[green]✓[/]" if f.get("confidence") == "confirmed" else "[yellow]?[/]"
-        head = [str(i), badge(f["sev"]), conf, title]
-        if len(names) == 3:
-            tail = [f["detail"], f["path"]]
-        elif len(names) == 2:
-            tail = [f["path"]]
-        else:
-            tail = []
-        tbl.add_row(*(head + tail))
-    return tbl
-
-
-def exploit_panels(limit=10):
-    panels = []
-    rows = sorted(merge_findings(), key=lambda x: (SEV_ORDER.get(x["sev"], 9), x["title"]))
-    shown = 0
-    seen = set()
-    for f in rows:
-        if not f.get("exploit") or f["title"] in seen:
-            continue
-        seen.add(f["title"])
-        if shown >= limit:
-            break
-        def _clean(x):
-            return re.sub(r"^\s*\d+\.\s*", "", str(x))
-        lines = "\n".join(f"   {i}. {_clean(st)}" for i, st in enumerate(f["exploit"], 1))
-        extra = ""
-        if f.get("tool"):
-            extra += f"\n[cyan]tool[/]  {f['tool']}"
-        if f.get("fix"):
-            extra += f"\n[cyan]fix[/]   {f['fix']}"
-        panels.append(Panel(
-            f"{badge(f['sev'])} [bold]{f['title']}[/]"
-            + (f"  [dim]{f['path']}[/]" if f["path"] else "") + "\n\n" + lines + extra,
-            border_style=SEV_COLOR.get(f["sev"], "white"), padding=(0, 1),
-            title=f"[dim]#{shown + 1}[/dim]", title_align="left"))
-        shown += 1
-    return panels
-
-
-def exploit_table():
-    menu = exploit_mod.build_menu(merge_findings())
-    if not menu:
-        return None
-    W = console.width
-    tbl = Table(box=box.SIMPLE_HEAD, header_style="bold cyan", expand=False,
-                padding=(0, 1), show_edge=False, pad_edge=False)
-    tbl.add_column("#", width=3, justify="right", style="dim", no_wrap=True)
-    show_mode = W >= 76
-    show_target = W >= 92
-    if show_mode:
-        tbl.add_column("MODE", width=5, no_wrap=True)
-    tbl.add_column("AKSI", width=max(18, min(38, W - 30)), no_wrap=True, overflow="ellipsis")
-    if show_target:
-        tbl.add_column("TARGET", no_wrap=True, overflow="ellipsis")
-    style = {"read": "[green]read[/]", "write": "[red]wrt[/]", "auth": "[magenta]auth[/]"}
-    for n, f, fn, mode, desc in menu:
-        row = [str(n)]
-        if show_mode:
-            row.append(style.get(mode, mode))
-        row.append(desc)
-        if show_target:
-            row.append(f.get("path", ""))
-        tbl.add_row(*row)
-    return Panel(tbl, title=f"[bold]EKSPLOIT TERSEDIA[/bold] [dim]({len(menu)})[/dim]",
-                 border_style="magenta", padding=(0, 1),
-                 subtitle="[dim]vulnex <url> --exploit-menu  ·  --exploit 1,3 --yes[/dim]",
-                 subtitle_align="left")
-
-
 def print_summary(url, elapsed):
-    counts = severity_counts(merged=True)
-    rows = sorted(merge_findings(), key=lambda x: (SEV_ORDER.get(x["sev"], 9), x["title"]))
-    conf_n = sum(1 for f in rows if f.get("confidence") == "confirmed")
-    console.print()
-    console.print(build_report_table())
-
-    left = Panel(
-        Group(Text.from_markup(severity_bar(counts, 40)),
-              Text.from_markup(counts_inline(counts)),
-              Text.from_markup(
-                  f"[bold]{len(rows)}[/] temuan · [green]{conf_n} confirmed[/] · "
-                  f"[yellow]{len(rows) - conf_n} suspected[/] · "
-                  f"[bold]{TESTS['n']}[/] tes · [bold]{elapsed:.1f}s[/]")),
-        title="[bold]RINGKASAN[/bold]", border_style="green", padding=(0, 1))
-
-    mods = Table(box=None, show_header=False, padding=(0, 1))
-    mods.add_column(style="dim", no_wrap=True)
-    mods.add_column(justify="right", no_wrap=True)
-    for m, n in sorted(MODULE_TESTS.items(), key=lambda x: -x[1])[:8]:
-        if n:
-            mods.add_row(m, f"[bold]{n}[/]")
-    right = Panel(mods, title="[bold]TES PER MODUL[/bold]", border_style="dim", padding=(0, 1))
-
-    if MODULE_TESTS:
-        grid = Table.grid(expand=True, padding=(0, 1))
-        grid.add_column(ratio=3)
-        grid.add_column(ratio=2)
-        grid.add_row(left, right)
-        console.print(grid)
-    else:
-        console.print(left)
-
-    et = exploit_table()
-    if et:
-        console.print(et)
-    if SHOW_GUIDES["on"]:
-        for p in exploit_panels():
-            console.print(p)
-
-
-def footer(url, jpath, mpath, hpath=None, spath=None):
-    host = urlparse(url).netloc.replace(":", "_")
-    body = Table.grid(padding=(0, 2))
-    body.add_column(style="cyan", no_wrap=True, width=9)
-    body.add_column(overflow="fold")
-    rep = f"[bold]{hpath}[/bold]\n[dim]{mpath}\n{jpath}[/dim]" if hpath else f"{jpath}\n[dim]{mpath}[/dim]"
-    if spath:
-        rep += f"\n[dim]{spath}[/dim]"
-    body.add_row("laporan", rep)
-    body.add_row("loot", f"[dim].workdir/loot/{host}/[/dim]")
-    body.add_row("eksploit", f"[bold]vulnex {url} --exploit-menu[/bold]")
-    body.add_row("", "[dim]atau  --exploit 1,3 --yes[/dim]")
-    console.print(Panel(body, box=box.ROUNDED, border_style="cyan", padding=(0, 1),
-                        title="[bold]SELANJUTNYA[/bold]", title_align="left"))
+    from tui import print_summary as _tui_print_summary
+    _tui_print_summary(url, elapsed, show_guides=SHOW_GUIDES["on"])
 
 
 def save_report(url, extra=None):
@@ -649,6 +575,11 @@ def save_report(url, extra=None):
     host = urlparse(url).netloc.replace(":", "_")
     merged = sorted(merge_findings(),
                     key=lambda x: (SEV_ORDER.get(x["sev"], 9), 0 if x.get("confidence") == "confirmed" else 1, x["title"]))
+    for f in merged:
+        if not f.get("curl_poc"):
+            poc = req_imp.finding_curl_poc(url, f)
+            if poc:
+                f["curl_poc"] = poc
     payload = {
         "target": url,
         "scanned_at": datetime.now().isoformat(),
@@ -682,6 +613,8 @@ def save_report(url, extra=None):
                     fh.write(f"- Path: `{f['path']}`\n")
                 if f.get("proof"):
                     fh.write(f"- Bukti: `{json.dumps(f['proof'])[:300]}`\n")
+                if f.get("curl_poc"):
+                    fh.write(f"- PoC curl: `{f['curl_poc']}`\n")
                 for s in f["exploit"]:
                     fh.write(f"  - {s}\n")
                 if f.get("tool"):
@@ -736,6 +669,8 @@ def _write_html(path, url, rows, payload, conf_n):
         blocks = ""
         if f.get("proof"):
             blocks += f'<div class="k">Bukti</div><pre>{_h.escape(json.dumps(f["proof"], indent=1))}</pre>'
+        if f.get("curl_poc"):
+            blocks += f'<div class="k">PoC curl</div><pre>{_h.escape(f["curl_poc"])}</pre>'
         if f.get("exploit"):
             steps = "".join(f"<li>{_h.escape(st)}</li>" for st in f["exploit"])
             blocks += f'<div class="k">Langkah eksploitasi</div><ol>{steps}</ol>'
@@ -862,6 +797,7 @@ def http_flood(url, seconds=10, concurrency=100, mode="get"):
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(prog="vulnex", description="VULNEX — web vulnerability scanner + exploit engine")
     ap.add_argument("-V", "--version", action="version", version=f"VULNEX v{VERSION}")
+    ap.add_argument("--tui", action="store_true", help="Buka interactive Textual TUI workbench (ala noxint)")
     ap.add_argument("--guides", action="store_true", help="Tampilkan panduan eksploitasi detail (default: tabel ringkas)")
     ap.add_argument("--oob", action="store_true", help="Aktifkan OOB callback (interactsh) untuk blind SSRF/XXE/XSS")
     ap.add_argument("--oob-server", default="https://oast.fun", metavar="URL", help="Server interactsh (default oast.fun)")
@@ -876,6 +812,15 @@ def parse_args(argv=None):
     ap.add_argument("--no-cve", dest="cve", action="store_false", help="Lewati lookup CVE")
     ap.add_argument("--no-upload-cleanup", dest="upload_cleanup", action="store_false",
                     help="Jangan coba hapus file upload setelah uji (default: coba hapus)")
+    ap.add_argument("--wayharvest", dest="wayharvest", action="store_true",
+                    help="Aktifkan harvest arsip (default: aktif)")
+    ap.add_argument("--no-wayharvest", dest="wayharvest", action="store_false",
+                    help="Lewati harvest Wayback+CommonCrawl")
+    ap.add_argument("--wh-file", default=None, metavar="FILE",
+                    help="Pakai hasil JSON wayharvest tersimpan (--wayharvest tidak perlu)")
+    ap.add_argument("--wh-limit", type=int, default=3000,
+                    help="Batas URL dari arsip (default 3000)")
+    ap.set_defaults(wayharvest=True)
     ap.add_argument("--smuggle", action="store_true",
                     help="Uji HTTP request smuggling (mengirim request malformed; default OFF)")
     ap.add_argument("url", nargs="?", help="Target URL, contoh: https://example.com")
@@ -912,6 +857,29 @@ def parse_args(argv=None):
     ap.add_argument("--proxy", default=None, metavar="URL", help="Proxy (mis http://127.0.0.1:8080 / socks5://..)")
     ap.add_argument("--rate", type=float, default=0.0, metavar="DETIK", help="Delay global antar request + jitter")
     ap.add_argument("--jitter", type=float, default=0.0, metavar="DETIK", help="Jitter acak untuk --rate")
+    ap.add_argument("--exclude", action="append", default=[], metavar="REGEX",
+                    help="Pola URL/path yang dilewati saat scan (ulang untuk banyak, mis /logout)")
+    ap.add_argument("--scope", action="append", default=[], metavar="REGEX",
+                    help="Pola URL/domain yang wajib masuk scope (ulang untuk banyak)")
+    ap.add_argument("-r", "--request", default=None, metavar="FILE",
+                    help="Import raw HTTP request (Burp) atau file .har")
+    ap.add_argument("--resume", action="store_true",
+                    help="Lanjutkan scan dari checkpoint terakhir (.workdir/checkpoints/)")
+    ap.add_argument("-l", "--list", dest="target_list", default=None, metavar="FILE",
+                    help="Scan batch banyak target dari file (atau '-' untuk stdin)")
+    ap.add_argument("-w", "--wordlist", default=None, metavar="FILE",
+                    help="Custom wordlist untuk directory & brute login")
+    ap.add_argument("--templates", default=None, metavar="PATH",
+                    help="File/folder template JSON/YAML untuk rule deteksi tambahan")
+    ap.add_argument("--browser", action="store_true",
+                    help="Aktifkan headless DOM/SPA analyzer (Playwright jika terpasang, fallback static)")
+    ap.add_argument("--webhook", default=None, metavar="URL",
+                    help="Kirim ringkasan & temuan baru ke webhook (Discord/Slack/JSON)")
+    ap.add_argument("--no-db", dest="use_db", action="store_false",
+                    help="Matikan penyimpanan riwayat & diff ke .workdir/vulnex.db")
+    ap.set_defaults(use_db=True)
+    ap.add_argument("--compare", default=None, metavar="JSON",
+                    help="Bandingkan hasil scan dengan laporan JSON sebelumnya (diff temuan baru/selesai)")
     args = ap.parse_args(argv)
     if args.only_vuln:
         args.ports = False
@@ -955,16 +923,11 @@ def exploit_flow(url, opts):
     if not sel and not interactive:
         return
     if interactive and not sel:
-        tbl = Table(box=box.SIMPLE, title="[bold]MENU EXPLOIT[/bold]")
-        tbl.add_column("#", width=3); tbl.add_column("SEV", width=9)
-        tbl.add_column("Temuan", max_width=40); tbl.add_column("Mode", width=16)
-        tbl.add_column("Fungsi", max_width=28); tbl.add_column("Path", max_width=30, overflow="fold")
-        for n, f, fn, mode, desc in menu:
-            tbl.add_row(str(n), Text(f["sev"], style=SEV_COLOR.get(f["sev"], "white")),
-                        f["title"], mode, desc, f.get("path", ""))
-        console.print(tbl)
+        panel = exploit_table(menu=menu, interactive=True)
+        if panel:
+            console.print(panel)
         try:
-            sel = console.input("[cyan]pilih nomor (koma, 'all', atau kosong untuk lewat):[/cyan] ").strip()
+            sel = console.input("[bold bright_cyan]› pilih nomor[/] [dim](koma, 'all', atau Enter untuk lewat)[/dim]: ").strip()
         except (EOFError, KeyboardInterrupt):
             console.print("[dim]stdin tidak interaktif — lewati exploit.[/dim]")
             return
@@ -1010,17 +973,22 @@ def exploit_flow(url, opts):
     console.print(f"[green]Loot:[/green] .workdir/loot/{url.split('//')[-1].split('/')[0].replace(':', '_')}/")
 
 
+def _print_compare(old_path, current_merged):
+    """Bandingkan temuan sekarang dengan laporan JSON sebelumnya."""
+    render_compare_table(old_path, current_merged)
+
+
 def main():
     args = parse_args()
     if getattr(args, "list_modules", False):
-        tbl = Table(box=box.SIMPLE_HEAD, header_style="bold cyan", title="[bold]MODUL VULNEX[/bold]")
-        tbl.add_column("modul", style="cyan"); tbl.add_column("keterangan")
         desc = {
             "subdomain": "enumerasi subdomain + wildcard DNS + takeover",
             "ports": "port scan + banner + service probe",
             "dirs": "directory bruteforce (filter soft-404)",
             "sensitive": "file sensitif + backup",
             "crawl": "crawler + param miner + OpenAPI + sitemap",
+            "js": "ekstrak endpoint, secret, dan .js.map dari JS bundle",
+            "templates": "rule deteksi deklaratif JSON/YAML (--templates)",
             "inj": "SQLi/XSS/LFI/SSTI/CMDi/SSRF/XXE/NoSQL/upload",
             "misconfig": "redirect/CORS/CRLF/methods/clickjacking",
             "api": "discovery API + PII + mutator publik",
@@ -1035,29 +1003,87 @@ def main():
             "race": "race condition / limit overrun",
             "cache": "cache deception / poisoning",
             "cve": "lookup CVE dari versi terdeteksi",
+            "smuggle": "HTTP request smuggling (timing differential)",
             "oob": "blind SSRF/XXE/XSS via interactsh",
             "brute": "brute-force login (XFF rotation)",
+            "extra": "Mass Assignment, Prototype Pollution, OAuth2/OIDC, WebSocket",
         }
-        for m in ALL_MODULES:
-            tbl.add_row(m, desc.get(m, ""))
-        console.print(tbl)
-        console.print("[dim]pakai: vulnex <url> --modules inj,authz,crypto[/dim]")
+        render_modules_table(ALL_MODULES, desc)
         return
-    if not args.url:
-        args.url = console.input("[bold cyan]Target URL[/bold cyan]: ").strip()
-        if not args.url:
-            console.print("[red]Target wajib[/red]")
+    if getattr(args, "tui", False):
+        from tui_app import launch
+        launch()
+        return
+    targets_batch = []
+    if getattr(args, "target_list", None):
+        if args.target_list == "-":
+            raw_lines = sys.stdin.read().splitlines()
+        else:
+            raw_lines = Path(args.target_list).read_text(encoding="utf-8", errors="replace").splitlines()
+        targets_batch = list(dict.fromkeys(
+            normalize_url(ln.strip()) for ln in raw_lines
+            if ln.strip() and not ln.strip().startswith("#")
+        ))
+        if not targets_batch:
+            console.print("[red]Daftar target kosong[/red]")
             sys.exit(1)
-    url = normalize_url(args.url)
-    SHOW_GUIDES["on"] = bool(getattr(args, "guides", False))
-    console.print(banner(url, args))
-    final_url, elapsed = run_scan(url, args)
-    print_summary(final_url, elapsed)
-    jpath, mpath, hpath, spath = save_report(final_url, {"duration": elapsed, "threads": args.threads})
-    footer(final_url, jpath, mpath, hpath, spath)
-    exploit_flow(final_url, args)
 
-    if args.flood:
+    if not targets_batch:
+        if not args.url and getattr(args, "request", None):
+            try:
+                reqs = req_imp.load_requests(args.request)
+                if reqs:
+                    args.url = reqs[0]["url"]
+            except Exception as exc:
+                console.print(f"[red]Gagal baca {args.request}: {exc}[/red]")
+                sys.exit(1)
+        if not args.url:
+            splash()
+            args.url = console.input("[bold #2ee6a8]Target URL[/]: ").strip()
+            if not args.url:
+                console.print("[red]Target wajib[/red]")
+                sys.exit(1)
+        targets_batch = [normalize_url(args.url)]
+
+    SHOW_GUIDES["on"] = bool(getattr(args, "guides", False))
+    any_high = False
+    for idx, url in enumerate(targets_batch, 1):
+        if idx > 1:
+            reset_run_state()
+        if len(targets_batch) > 1:
+            console.print(f"\n[bold cyan]=== TARGET {idx}/{len(targets_batch)}: {url} ===[/bold cyan]")
+        else:
+            console.print(banner(url, args))
+        final_url, elapsed = run_scan(url, args)
+        print_summary(final_url, elapsed)
+        merged = merge_findings()
+        jpath, mpath, hpath, spath = save_report(final_url, {"duration": elapsed, "threads": args.threads})
+        footer(final_url, jpath, mpath, hpath, spath)
+        counts = severity_counts(merged=True)
+        new_findings = []
+        if getattr(args, "use_db", True):
+            try:
+                diff = store_mod.record_scan(final_url, merged, counts)
+                new_findings = diff.get("new") or []
+                if diff.get("had_previous"):
+                    console.print(
+                        f"[cyan]History DB:[/cyan] {len(new_findings)} temuan baru, "
+                        f"{len(diff.get('resolved') or [])} selesai sejak scan sebelumnya"
+                    )
+            except Exception as exc:
+                console.print(f"[yellow]DB history gagal: {exc}[/yellow]")
+        if getattr(args, "webhook", None):
+            ok = store_mod.send_webhook(args.webhook, final_url, counts, new_findings=new_findings)
+            console.print(f"[cyan]Webhook:[/cyan] {'terkirim' if ok else 'gagal'}")
+        if getattr(args, "compare", None):
+            _print_compare(args.compare, merged)
+        if len(targets_batch) == 1:
+            exploit_flow(final_url, args)
+        if counts["CRITICAL"] + counts["HIGH"]:
+            any_high = True
+
+    if len(targets_batch) == 1 and args.flood:
+        final_url = targets_batch[0]
         console.print(Panel.fit(
             f"[bold red]HTTP FLOOD[/bold red] — {args.method} x {args.concurrency} koneksi selama {args.flood}s",
             border_style="red",
@@ -1068,7 +1094,7 @@ def main():
             f"{stats['err']} error | {stats['bytes']} byte"
         )
 
-    if severity_counts(merged=True)["CRITICAL"] + severity_counts(merged=True)["HIGH"]:
+    if any_high:
         sys.exit(2)
 
 

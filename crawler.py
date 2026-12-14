@@ -130,12 +130,12 @@ def harvest_sitemap(root, session, timeout=12, limit=200):
 
 
 def crawl(url, session, timeout=10, max_urls=MAX_URLS, max_depth=MAX_DEPTH):
-    """DFS same-origin: kumpulkan URL berparameter + form + endpoint."""
+    """BFS same-origin: kumpulkan URL berparameter + form + endpoint."""
     set_module("crawler")
     origin = _origin(url)
-    seen, queue, pages, forms = set(), [url], [], []
+    seen, queue, pages, forms = set(), [(url, 0)], [], []
     while queue and len(pages) < max_urls:
-        u = queue.pop(0)
+        u, depth = queue.pop(0)
         if u in seen:
             continue
         seen.add(u)
@@ -143,12 +143,14 @@ def crawl(url, session, timeout=10, max_urls=MAX_URLS, max_depth=MAX_DEPTH):
         r = req(session, u, timeout=timeout)
         if r is None or r.status_code != 200:
             continue
+        if up.urlparse(u).query and u not in pages:
+            pages.append(u)
         ct = r.headers.get("Content-Type", "").lower()
         if "html" not in ct:
             continue
-        depth = len(pages)
         body = r.text or ""
-        pages.append(u)
+        if u not in pages:
+            pages.append(u)
         for m in FORM_RE.finditer(body):
             ftag = m.group(0)
             action = re.search(r'action\s*=\s*["\']([^"\']*)', ftag, re.I)
@@ -161,7 +163,7 @@ def crawl(url, session, timeout=10, max_urls=MAX_URLS, max_depth=MAX_DEPTH):
                     continue
                 vl = re.search(r'value\s*=\s*["\']([^"\']*)', tag, re.I)
                 typ = re.search(r'type\s*=\s*["\']([^"\']+)', tag, re.I)
-                if typ and typ.group(1).lower() in ("submit", "button", "file", "image"):
+                if typ and typ.group(1).lower() in ("submit", "button", "image"):
                     continue
                 fields[nm.group(1)] = vl.group(1) if vl else ""
             if fields:
@@ -170,13 +172,13 @@ def crawl(url, session, timeout=10, max_urls=MAX_URLS, max_depth=MAX_DEPTH):
             for m in re.finditer(r'href\s*=\s*["\']([^"\']+)', body, re.I):
                 n = _normalize(m.group(1), origin)
                 if n and n not in seen:
-                    queue.append(n)
+                    queue.append((n, depth + 1))
     urls_with_q = [u for u in pages if up.urlparse(u).query]
     log(f"Crawler: {len(pages)} halaman, {len(forms)} form, {len(urls_with_q)} URL berparameter", "cyan")
     return {"pages": pages, "forms": forms, "urls_with_query": urls_with_q}
 
 
-def injection_targets(root, session, start_url, openapi=None, timeout=10, limit=24):
+def injection_targets(root, session, start_url, openapi=None, timeout=10, limit=24, extra=None):
     """Gabungkan semua sumber parameter -> daftar URL siap diuji injeksi."""
     set_module("targets")
     targets = []
@@ -212,5 +214,18 @@ def injection_targets(root, session, start_url, openapi=None, timeout=10, limit=
         for p, pname, loc, meth in openapi["params"]:
             if loc in ("path", "query", "body", "form"):
                 add(root + p, pname, "openapi-" + loc)
+    if extra:
+        archived = [u for u in (extra.get("urls_with_query") or [])][:200]
+        for u in archived:
+            for name, (val, src) in extract_params(u):
+                add(u, name, "archive")
+        c["urls_with_query"].extend(archived)
+        for ep in (extra.get("endpoints") or [])[:limit]:
+            if not ep.startswith("/") or len(ep) > 120:
+                continue
+            for raw in ("id", "page", "q"):
+                add(f"{root}{ep}?{raw}=1", raw, "archive")
+        log(f"Wayharvest: {len(extra.get('urls') or [])} URL arsip -> "
+            f"{len(targets)} kombinasi param", "cyan")
     log(f"Target injeksi: {len(targets)} kombinasi param", "cyan")
     return targets, c

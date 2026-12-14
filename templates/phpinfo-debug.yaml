@@ -1,0 +1,23 @@
+id: phpinfo-debug-exposed
+name: phpinfo() / Debug page terekspos
+severity: MEDIUM
+remediation: Hapus file phpinfo.php dan nonaktifkan mode debug di production.
+requests:
+  - method: GET
+    path:
+      - /phpinfo.php
+      - /info.php
+      - /test.php
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "PHP Version"
+          - "Configuration"
+    extractors:
+      - type: regex
+        regex:
+          - "PHP Version ([0-9.]+)"

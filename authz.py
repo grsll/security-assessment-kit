@@ -133,4 +133,43 @@ def run_authz(root, session, endpoints, timeout=10, max_eps=60, token_a=None, to
     if not hit:
         log(f"Authz matrix: {len(protected)} endpoint terproteksi, alt-auth gagal", "green")
     bola_diff(root, session, endpoints, token_a, token_b, timeout=timeout)
+    horizontal_idor(root, session, endpoints, token_a, timeout=timeout)
     return {"protected": len(protected), "public_writes": public_writes}
+
+
+def horizontal_idor(root, session, endpoints, token_a=None, timeout=10, limit=15):
+    """Uji IDOR horizontal: substitusi ID numerik pada endpoint API dengan token user biasa."""
+    if not token_a:
+        return False
+    set_module("idor-horizontal")
+    ha = {"Authorization": "Bearer " + token_a}
+    cands = []
+    for e in (endpoints or []):
+        m = re.match(r"^(.*/)(\d+)(/.*)?$", e)
+        if m:
+            cands.append((m.group(1), int(m.group(2)), m.group(3) or ""))
+        elif re.match(r"^/api/(users|orders|invoices|profiles|accounts|tickets|messages)$", e, re.I):
+            cands.append((e.rstrip("/") + "/", 1, ""))
+    if not cands:
+        return False
+    hit = False
+    for prefix, num, suffix in cands[:limit]:
+        other = num + 1 if num < 9999 else num - 1
+        r1 = _send(session, f"{root}{prefix}{num}{suffix}", "GET", headers=ha, timeout=timeout)
+        r2 = _send(session, f"{root}{prefix}{other}{suffix}", "GET", headers=ha, timeout=timeout)
+        if r1 is None or r2 is None:
+            continue
+        if r1.status_code == 200 and r2.status_code == 200 and not is_soft404(r2):
+            if r1.text != r2.text and len(r2.text or "") > 10:
+                ep = f"{prefix}{other}{suffix}"
+                add_finding(
+                    "HIGH",
+                    "IDOR horizontal (substitusi ID)",
+                    f"{ep}: token user dapat mengakses ID lain ({num} & {other}) dengan respons berbeda",
+                    ep,
+                    confidence="suspected",
+                    proof={"id_a": num, "id_b": other, "status": 200},
+                )
+                hit = True
+                break
+    return hit

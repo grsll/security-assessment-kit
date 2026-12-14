@@ -10,7 +10,7 @@ import time
 from urllib.parse import urlparse, quote
 
 from core import (add_finding, log, req, tick, get_params, rebuild, b64d, jwt_hunt,
-                  jwt_crack, baseline, count_outside_baseline, strip_volatile, is_soft404)
+                  jwt_crack, baseline, count_outside_baseline, strip_volatile, is_soft404, is_waf_block)
 from data import DEFAULT_CREDS, WAF_SIG
 
 SQLI_PAYLOADS = [
@@ -62,9 +62,14 @@ def check_sqli(url, session, timeout=10):
     if not params:
         params = [("id", "1")]
     for name, _v in params[:4]:
+        bl_t0 = time.time()
+        bl_r = req(session, rebuild(base, params, {name: "1"}), timeout=timeout)
+        base_dt = time.time() - bl_t0
+        base_code = bl_r.status_code if bl_r is not None else 200
+        base_txt = bl_r.text if bl_r is not None else ""
         for pay in SQLI_PAYLOADS:
             r = req(session, rebuild(base, params, {name: pay}), timeout=timeout)
-            if r is None:
+            if r is None or is_waf_block(r, base_code, base_txt):
                 continue
             if re.search(r"(format|invalid).{0,30}(email|json)|email wajib|tidak valid", r.text[:2000], re.I) and "@" not in pay:
                 log(f"SQLi: param `{name}` tervalidasi sebelum query", "yellow")
@@ -89,10 +94,17 @@ def check_sqli(url, session, timeout=10):
             add_finding("HIGH", "SQL Injection (boolean blind)", f"Param `{name}`: beda TRUE vs FALSE konsisten 3x", urlparse(base).path, proof={"true": t, "false": f}, confidence="confirmed")
             return True
         for pay, wait in (("' AND SLEEP(3)-- -", 3), ("' AND pg_sleep(3)-- -", 3), ("'; WAITFOR DELAY '0:0:3'-- -", 3)):
-            t0 = time.time(); req(session, rebuild(base, params, {name: pay}), timeout=timeout + 5); dt = time.time() - t0
-            if dt >= wait + 2.0:
-                add_finding("CRITICAL", "SQL Injection (time-based)", f"Param `{name}`: tertunda {dt:.1f}s", urlparse(base).path, {"payload": pay}, confidence="confirmed")
-                return True
+            thresh = max(wait + 1.5, base_dt + wait)
+            t0 = time.time()
+            r1 = req(session, rebuild(base, params, {name: pay}), timeout=timeout + 5)
+            dt = time.time() - t0
+            if r1 is not None and not is_waf_block(r1, base_code, base_txt) and dt >= thresh:
+                t1 = time.time()
+                r2 = req(session, rebuild(base, params, {name: pay}), timeout=timeout + 5)
+                dt2 = time.time() - t1
+                if r2 is not None and dt2 >= thresh:
+                    add_finding("CRITICAL", "SQL Injection (time-based)", f"Param `{name}`: tertunda konsisten 2x ({dt:.1f}s, {dt2:.1f}s)", urlparse(base).path, {"payload": pay}, confidence="confirmed")
+                    return True
     log("SQLi: tidak terdeteksi", "green")
     return False
 
@@ -119,7 +131,10 @@ def check_xss(url, session, timeout=10):
     for name, _v in params[:6]:
         for pay in payloads:
             r = req(session, rebuild(base, params, {name: pay}), timeout=timeout)
-            if r is None:
+            if r is None or is_waf_block(r):
+                continue
+            ct = (r.headers.get("Content-Type") or "").lower()
+            if ct and not any(x in ct for x in ("html", "xhtml", "svg")):
                 continue
             body = r.text
             if pay in body:
@@ -171,10 +186,11 @@ def check_ssti(url, session, timeout=10):
     for name, _v in params[:4]:
         bl = baseline(session, rebuild(base, params, {name: "ssti-baseline"}), timeout=timeout)
         base_text = bl[1] if bl else ""
+        base_code = bl[0].status_code if bl else 200
         proofs = []
         for pay, expected in (("{{7*7}}", "49"), ("${7*7}", "49"), ("<%= 7*7 %>", "49"), ("{{7*'7'}}", "777777777")):
             r = req(session, rebuild(base, params, {name: pay}), timeout=timeout)
-            if r is None:
+            if r is None or is_waf_block(r, base_code, base_text):
                 continue
             body = r.text
             if pay in body:
@@ -908,4 +924,60 @@ def check_upload_bypass(root, session, forms, timeout=15, cleanup=True):
             break
     if not hit:
         log("Upload: tidak ada bypass terdeteksi", "green")
+    return hit
+
+
+def check_post_injection(targets, session, timeout=10, safe=False):
+    """Uji injeksi SQLi/XSS/SSTI pada target POST form dan OpenAPI JSON body."""
+    if safe:
+        return False
+    cands = [t for t in (targets or []) if t.get("kind") in ("form-post", "openapi-body")][:10]
+    if not cands:
+        return False
+    hit = False
+    for t in cands:
+        u = t["url"]
+        p = t["param"]
+        is_json = t["kind"] == "openapi-body"
+        base_r = req(session, u, method="POST",
+                     json={p: "vulnexbase"} if is_json else None,
+                     data=None if is_json else {p: "vulnexbase"},
+                     timeout=timeout)
+        base_txt = (base_r.text or "") if base_r is not None else ""
+        # 1) SQLi error probe
+        r_sqli = req(session, u, method="POST",
+                     json={p: "1'"} if is_json else None,
+                     data=None if is_json else {p: "1'"},
+                     timeout=timeout)
+        if r_sqli is not None and any(re.search(err, (r_sqli.text or "")[:120000], re.I) for err in SQL_ERRORS) and not any(re.search(err, base_txt[:120000], re.I) for err in SQL_ERRORS):
+            add_finding("CRITICAL", "SQL Injection (POST)",
+                        f"Param POST `{p}` memicu SQL error di {urlparse(u).path}",
+                        urlparse(u).path, confidence="confirmed",
+                        proof={"param": p, "kind": t["kind"]})
+            hit = True
+            continue
+        # 2) XSS reflection probe
+        marker = "vulnex<xss>91"
+        r_xss = req(session, u, method="POST",
+                    json={p: marker} if is_json else None,
+                    data=None if is_json else {p: marker},
+                    timeout=timeout)
+        if r_xss is not None and marker in (r_xss.text or "") and marker not in base_txt:
+            add_finding("HIGH", "XSS Reflected (POST)",
+                        f"Param POST `{p}` merefleksikan tag HTML tanpa encoding",
+                        urlparse(u).path, confidence="confirmed",
+                        proof={"param": p, "kind": t["kind"]})
+            hit = True
+            continue
+        # 3) SSTI probe
+        r_ssti = req(session, u, method="POST",
+                     json={p: "{{7*7}}"} if is_json else None,
+                     data=None if is_json else {p: "{{7*7}}"},
+                     timeout=timeout)
+        if r_ssti is not None and "49" in (r_ssti.text or "") and "49" not in base_txt and "{{7*7}}" not in (r_ssti.text or ""):
+            add_finding("CRITICAL", "SSTI (POST)",
+                        f"Param POST `{p}` mengevaluasi `{{7*7}}` -> `49`",
+                        urlparse(u).path, confidence="confirmed",
+                        proof={"param": p, "kind": t["kind"]})
+            hit = True
     return hit

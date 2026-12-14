@@ -1,0 +1,21 @@
+id: spring-boot-actuator
+name: Spring Boot Actuator terekspos
+severity: HIGH
+remediation: Batasi akses /actuator/* hanya untuk jaringan internal atau aktifkan autentikasi Spring Security.
+requests:
+  - method: GET
+    path:
+      - /actuator
+      - /actuator/env
+      - /actuator/health
+      - /actuator/heapdump
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: or
+        words:
+          - '"_links"'
+          - '"activeProfiles"'
+          - '"propertySources"'

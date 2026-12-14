@@ -1,0 +1,19 @@
+id: prometheus-metrics-exposed
+name: Prometheus / Metrics endpoint terekspos
+severity: MEDIUM
+remediation: Batasi endpoint /metrics hanya untuk scraper Prometheus internal.
+requests:
+  - method: GET
+    path:
+      - /metrics
+      - /prometheus
+      - /api/metrics
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "# HELP"
+          - "# TYPE"

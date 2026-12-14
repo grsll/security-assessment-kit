@@ -62,12 +62,18 @@ def _ctx(minv=None, maxv=None, ciphers=None, seclevel=0):
         return None      # jangan fallback: fallback menyebabkan false positive
     if minv is not None:
         try:
-            ctx.minimum_version = minv
+            import warnings as _w
+            with _w.catch_warnings():
+                _w.simplefilter("ignore", DeprecationWarning)
+                ctx.minimum_version = minv
         except Exception:
             return None
     if maxv is not None:
         try:
-            ctx.maximum_version = maxv
+            import warnings as _w
+            with _w.catch_warnings():
+                _w.simplefilter("ignore", DeprecationWarning)
+                ctx.maximum_version = maxv
         except Exception:
             return None
     return ctx

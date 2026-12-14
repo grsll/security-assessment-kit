@@ -639,10 +639,11 @@ def dir_bruteforce(root, session, threads=40, timeout=6, limit=500):
             return None
         return None
 
-    with cf.ThreadPoolExecutor(max_workers=threads) as ex:
-        for out in ex.map(probe, (DIR_WORDS + profile_extra("dir"))[:limit]):
-            if out:
-                found.append(out)
+    from core import get_custom_wordlist
+    import async_engine
+    cw = get_custom_wordlist()
+    words = list(dict.fromkeys(cw + DIR_WORDS + profile_extra("dir")))[:max(limit, len(cw))]
+    found = async_engine.probe_paths(root, words, session=session, concurrency=threads, timeout=timeout)
 
     blocked_403 = 0
     for path, code, size in found:

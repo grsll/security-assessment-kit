@@ -62,8 +62,11 @@ def _wordlist(size):
     for b in bases:
         words.append(b.upper())
     words = list(dict.fromkeys(words))
+    from core import get_custom_wordlist
+    cw = get_custom_wordlist()
+    words = list(dict.fromkeys(cw + words))
     words += [p for _u, p in _data.DEFAULT_CREDS]
-    return words[:size]
+    return words[:max(size, len(cw))]
 
 
 def _login_shape(session, root, ep, timeout):

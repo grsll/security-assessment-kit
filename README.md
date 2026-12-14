@@ -4,9 +4,12 @@ Web vulnerability scanner + exploit engine (TUI).
 
 ```bash
 pip install -r requirements.txt
+pip install -e .                         # opsional: pasang CLI `vulnex` & `celah`
 python3 vulnex.py https://target.tld
 python3 vulnex.py https://target.tld --only-vuln -q
 python3 vulnex.py https://target.tld --exploit-menu
+python3 vulnex.py -l targets.txt -q      # batch multi-target
+python3 vulnex.py -r request.txt         # import Burp raw request / .har
 python3 celah.py https://target.tld      # alias lama (VULNEX)
 ```
 
@@ -38,14 +41,28 @@ Output selalu jatuh ke `$(pwd)/.workdir/` (reports + loot) — sama seperti nucl
 | `--exploit PILIHAN` / `--exploit-menu` | mesin exploit setelah scan |
 | `-V` / `--version` | versi |
 | `--oob` / `--oob-server URL` / `--oob-wait N` | OOB callback (interactsh) untuk blind SSRF/XXE/XSS |
+| `--no-wayharvest` | matikan harvest arsip (default: Wayback+CommonCrawl aktif di tahap `crawl`) |
+| `--wh-file FILE` | pakai JSON hasil harvest tersimpan (tanpa jaringan ke arsip) |
+| `--wh-limit N` | batas URL dari arsip (default 3000) |
 | `--guides` | panduan eksploitasi detail (bukan tabel ringkas) |
 | `--modules A,B` / `--list-modules` | jalankan hanya modul terpilih |
 | `--no-race` / `--no-cache` / `--no-cve` | matikan modul tertentu |
 | `--no-upload-cleanup` | jangan coba hapus file upload setelah uji (default: dicoba) |
 | `--loot-full` / `--loot-limit` / `--loot-n` / `--yes` | opsi exploit |
+| `-l` / `--list FILE` | scan batch banyak target dari file atau `-` (stdin) |
+| `-r` / `--request FILE` | import raw HTTP request (Burp) atau `.har` |
+| `-w` / `--wordlist FILE` | custom wordlist untuk directory brute & brute login |
+| `--scope REGEX` / `--exclude REGEX` | filter URL/domain masuk/keluar scope |
+| `--resume` | lanjutkan scan dari checkpoint `.workdir/checkpoints/` |
+| `--templates PATH` | tambah folder/file template JSON/YAML (built-in `templates/` otomatis aktif) |
+| `--browser` | aktifkan headless DOM/SPA analyzer (Playwright jika terpasang, fallback static) |
+| `--webhook URL` / `--no-db` | kirim ringkasan & temuan baru ke webhook; riwayat/diff tersimpan di `.workdir/vulnex.db` |
+| `--tui` | buka interactive Textual TUI workbench |
 
 ## Modul
 - `crawler.py` — crawler + param miner + OpenAPI parser → umpan ke injeksi
+- `wayharvest.py` — Wayback CDX + CommonCrawl → JSON feed crawl (juga CLI mandiri:
+  `python3 wayharvest.py example.com -o .workdir/wayharvest/example.com.json`)
 - `adaptive.py` — deteksi stack/auth/WAF → check spesifik
 - `authz.py` — method matrix, alt-auth, BOLA 2-token diff
 - `exploit.py` — 15 fungsi exploit → `.workdir/loot/<host>/`
@@ -57,17 +74,40 @@ Output selalu jatuh ke `$(pwd)/.workdir/` (reports + loot) — sama seperti nucl
 - `cache.py` — cache deception / poisoning
 - `cve.py` — versi → CVE (NVD CPE, alias f5:nginx, fallback CIRCL)
 - `sarif.py` — ekspor SARIF 2.1.0 untuk CI
-- `crawler.py` — crawler, param miner, OpenAPI parser, sitemap harvest
-- laporan: `.workdir/reports/*.{html,md,json}` (HTML = deliverable pentest)
+- `js_analyzer.py` — ekstrak endpoint tersembunyi, secret/token, S3, dan `.js.map` dari JS bundle
+- `req_import.py` — parser raw HTTP request / HAR & generator `curl_poc` di laporan
+- `checkpoint.py` — simpan & pulihkan progres scan (`--resume`)
+- `templates.py` + `templates/` — rule deteksi deklaratif YAML/JSON (Spring Actuator, metrics, phpinfo, Swagger, server-status, kubeconfig)
+- `store.py` — riwayat scan & continuous diff di SQLite (`.workdir/vulnex.db`) + webhook alert
+- `browser_dom.py` — headless SPA crawler & DOM XSS sink/source analyzer (`--browser`)
+- `async_engine.py` — probe path paralel (`httpx` async jika tersedia, fallback thread pool)
+- `checks.py` / `api.py` — global WAF block guard (`is_waf_block`), context-aware XSS, multi-round time-based SQLi, dan baseline check pada XFF rate-limit
+- laporan: `.workdir/reports/*.{html,md,json,sarif}` (HTML = deliverable pentest, lengkap dengan `curl_poc`)
+
+## Wayharvest (Wayback + CommonCrawl → crawl)
+
+```bash
+vulnex https://target.tld                    # otomatis di tahap crawl
+vulnex https://target.tld --no-wayharvest    # matikan harvest
+vulnex https://target.tld --wh-file .workdir/wayharvest/target.tld_xxx.json
+python3 wayharvest.py target.tld -o hasil.json           # mandiri, tanpa scan
+```
+Hasil: semua URL arsip (filter 2xx), URL berparameter, endpoint, file JS, path
+menarik (`.env`, `.git`, admin, api, swagger, backup), param rahasia di URL, dan
+subdomain. Temuan otomatis: *Path sensitif ter-arsip* (MED), *Secret ter-ekspos
+di URL ter-arsip* (HIGH), *Subdomain dari arsip* (LOW). Source dicatat di JSON
+(`notes: ["wayback:prefix:N", "cc:unreachable"]`) — kalau CommonCrawl tak
+terjangkau, Wayback tetap dipakai.
 
 ## Test
 ```bash
-python3 -m unittest discover -s tests   # 24 regresi (presisi, sensitivitas, exploit)
+python3 -m unittest discover -s tests   # regresi (presisi, sensitivitas, exploit, wayharvest)
 ```
 
 ## Output
 - `.workdir/reports/<host>_<ts>.{html,md,json,sarif}` — laporan
 - `.workdir/loot/<host>/` — hasil exploit (dump data)
+- `.workdir/wayharvest/<host>_<ts>.json` — hasil harvest arsip (feed crawl ulang)
 
 ## OOB (blind vulnerability)
 
