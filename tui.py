@@ -160,6 +160,12 @@ def banner(url, opts=None):
             modes.append("[yellow]oob[/]")
         if getattr(opts, "brute", False) and not getattr(opts, "safe", False):
             modes.append("[red]brute[/]")
+        if getattr(opts, "ml", True):
+            modes.append("[#2ee6a8]ml[/]")
+        else:
+            modes.append("[dim]ml:off[/]")
+        if getattr(opts, "ml_filter_fp", False):
+            modes.append("[yellow]ml-filter-fp[/]")
         if getattr(opts, "rate", 0):
             modes.append(f"[dim]rate:{opts.rate}s[/]")
         if modes:
@@ -278,8 +284,9 @@ def build_report_table():
             padding=(0, 1),
         )
 
+    has_ml = any(isinstance(f.get("ml"), dict) for f in rows)
     W = console.width
-    fixed = 3 + 6 + 4  # #, SEV, CONF
+    fixed = 3 + 6 + 4 + (5 if has_ml else 0)  # #, SEV, CONF, [ML]
     overhead = fixed + (3 * 2) + 4
     avail = max(24, W - overhead)
 
@@ -307,13 +314,28 @@ def build_report_table():
     tbl.add_column("#", width=3, justify="right", style="dim", no_wrap=True)
     tbl.add_column("SEV", width=6, no_wrap=True)
     tbl.add_column("CONF", width=4, justify="center", no_wrap=True)
+    if has_ml:
+        tbl.add_column("ML", width=5, justify="right", no_wrap=True)
     for name, w in zip(names, widths):
         tbl.add_column(name, width=w, no_wrap=True, overflow="ellipsis")
 
     for i, f in enumerate(rows, 1):
         title = f["title"] + (f" [dim](x{f['count']})[/]" if f.get("count", 1) > 1 else "")
         conf = "[bold #2ee6a8]✓[/]" if f.get("confidence") == "confirmed" else "[yellow]~[/]"
-        head = [str(i), pill_badge(f["sev"]), conf, title]
+        head = [str(i), pill_badge(f["sev"]), conf]
+        if has_ml:
+            ml = f.get("ml") or {}
+            risk = ml.get("ml_risk")
+            lbl = ml.get("ml_label")
+            if risk is None:
+                head.append("[dim]-[/]")
+            elif lbl == "likely_fp":
+                head.append(f"[dim]{risk}%[/]")
+            elif risk >= 75:
+                head.append(f"[bold #2ee6a8]{risk}%[/]")
+            else:
+                head.append(f"[yellow]{risk}%[/]")
+        head.append(title)
         if len(names) == 3:
             tail = [f["detail"], f"[dim]{f['path']}[/]" if f["path"] else ""]
         elif len(names) == 2:
@@ -428,18 +450,32 @@ def print_summary(url, elapsed, show_guides=False, exploit_limit=10):
     console.print(build_report_table())
 
     verdict = _risk_verdict(counts)
-    left = Panel(
-        Group(
-            Text.from_markup(f"{verdict}   {counts_inline(counts)}"),
-            Text.from_markup(severity_bar(counts, 40)),
-            Text.from_markup(
-                f"[bold white]{len(rows)}[/] temuan [dim]·[/] "
-                f"[#2ee6a8]{conf_n} confirmed[/] [dim]·[/] "
-                f"[yellow]{len(rows) - conf_n} suspected[/] [dim]·[/] "
-                f"[bold]{TESTS['n']}[/] tes [dim]·[/] "
-                f"[bold]{_fmt_duration(elapsed)}[/] [dim]({rps:.1f} req/s)[/]"
-            ),
+    ml_rows = [f["ml"] for f in rows if isinstance(f.get("ml"), dict)]
+    summary_items = [
+        Text.from_markup(f"{verdict}   {counts_inline(counts)}"),
+        Text.from_markup(severity_bar(counts, 40)),
+        Text.from_markup(
+            f"[bold white]{len(rows)}[/] temuan [dim]·[/] "
+            f"[#2ee6a8]{conf_n} confirmed[/] [dim]·[/] "
+            f"[yellow]{len(rows) - conf_n} suspected[/] [dim]·[/] "
+            f"[bold]{TESTS['n']}[/] tes [dim]·[/] "
+            f"[bold]{_fmt_duration(elapsed)}[/] [dim]({rps:.1f} req/s)[/]"
         ),
+    ]
+    if ml_rows:
+        ml_tp = sum(1 for m in ml_rows if m.get("ml_label") == "true_positive")
+        ml_fp = sum(1 for m in ml_rows if m.get("ml_label") == "likely_fp")
+        ml_rev = len(ml_rows) - ml_tp - ml_fp
+        avg_r = round(sum(m.get("ml_risk", 0) for m in ml_rows) / len(ml_rows), 1)
+        summary_items.append(
+            Text.from_markup(
+                f"[cyan]ML Triage:[/] [#2ee6a8]{ml_tp} TP[/] [dim]·[/] "
+                f"[yellow]{ml_rev} review[/] [dim]·[/] "
+                f"[dim]{ml_fp} likely-FP[/] [dim](avg risk {avg_r}%)[/]"
+            )
+        )
+    left = Panel(
+        Group(*summary_items),
         title="[bold #2ee6a8]RINGKASAN[/bold #2ee6a8]",
         border_style="green" if not (counts["CRITICAL"] or counts["HIGH"]) else "cyan",
         box=box.ROUNDED,

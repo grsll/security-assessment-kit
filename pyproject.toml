@@ -26,5 +26,5 @@ py-modules = [
     "wayharvest", "exploit", "oob", "crypto", "race", "cve",
     "cache", "sarif", "smuggling", "tui", "tui_app", "data",
     "guides", "guides_api", "js_analyzer", "req_import", "checkpoint",
-    "templates", "store", "browser_dom", "async_engine",
+    "templates", "store", "browser_dom", "async_engine", "ml_engine",
 ]

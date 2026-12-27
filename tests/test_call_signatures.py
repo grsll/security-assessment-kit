@@ -41,7 +41,7 @@ def _calls(src):
 
 # nama yang dipanggil pada *instance* (variabel lokal bernama sama dengan modul)
 INSTANCE_METHODS = {
-    "oob": {"register", "poll", "wait", "close", "report", "new_url"},
+    "oob": {"register", "poll", "wait", "close", "report", "new_url", "start"},
 }
 
 

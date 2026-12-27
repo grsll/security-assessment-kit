@@ -309,3 +309,44 @@ def blind_xss(root, session, mutators, oob, timeout=12):
     if n:
         log(f"OOB: {n} payload blind-XSS ditanam", "cyan")
     return n
+class LocalOOB:
+    def __init__(self, port=8999):
+        self.port = port
+        self.hits = []
+        self.domain = f"127.0.0.1:{port}"
+        self.registered = True
+        self.base = f"http://{self.domain}"
+        self._server = None
+        self._thread = None
+
+    def start(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        class Handler(BaseHTTPRequestHandler):
+            log_message = lambda *a: None
+            def do_GET(self):
+                self.server.oob.hits.append({"protocol": "http", "remote": self.client_address[0], "raw": self.path, "full_id": self.path.strip("/")})
+                self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+            def do_POST(self):
+                self.do_GET()
+        self._server = HTTPServer(("0.0.0.0", self.port), Handler)
+        self._server.oob = self
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        log(f"OOB Lokal aktif: {self.base}", "cyan")
+        return True
+
+    def new_url(self, label="x", scheme="http"):
+        return f"{scheme}://{self.domain}/{label}-{_rand(4)}"
+
+    def poll(self):
+        out, self.hits = self.hits, []
+        return out
+
+    def wait(self, seconds=10, interval=2):
+        time.sleep(seconds)
+        return self.poll()
+
+    def close(self):
+        if self._server:
+            self._server.shutdown()

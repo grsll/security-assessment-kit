@@ -26,8 +26,19 @@ _SECRET_PATTERNS = [
 ]
 
 _S3_RE = re.compile(r'https?://([a-z0-9.-]+\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com[^\s"\'`<>]*)', re.I)
+_CUSTOM_S3_RE = re.compile(
+    r'(https?://(?:s3|storage|minio|bucket|oss|spaces|cdn)[.-][a-z0-9.-]+(?::\d+)?/[a-z0-9._/-]+)',
+    re.I,
+)
 _INTERNAL_URL_RE = re.compile(
     r'https?://(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d+)?[^\s"\'`<>]*'
+)
+_TOKEN_STORAGE_RE = re.compile(
+    r'\b(localStorage|sessionStorage)\.setItem\s*\(\s*["\']([^"\']*(?:token|jwt|auth|access|refresh|session|bearer|secret)[^"\']*)["\']',
+    re.I,
+)
+_DOM_SINK_RE = re.compile(
+    r'\b(dangerouslySetInnerHTML|innerHTML\s*=|outerHTML\s*=|document\.write\s*\()'
 )
 
 _PLACEHOLDER_HINTS = ("example", "placeholder", "your_", "xxxx", "dummy", "changeme", "test_key", "123456")
@@ -77,9 +88,16 @@ def collect_js_urls(root, page_html="", crawl_pages=None, extra_wh=None, limit=3
 
 
 def analyze_js_text(js_url, text):
-    """Ekstrak endpoint, secret, referensi S3, dan URL internal dari konten JS."""
+    """Ekstrak endpoint, secret, referensi S3, URL internal, token storage, dan DOM sink dari konten JS."""
     if not text:
-        return {"endpoints": [], "secrets": [], "s3": [], "internal_urls": []}
+        return {
+            "endpoints": [],
+            "secrets": [],
+            "s3": [],
+            "internal_urls": [],
+            "token_storage": [],
+            "dom_sinks": [],
+        }
 
     endpoints = []
     seen_ep = set()
@@ -91,24 +109,56 @@ def analyze_js_text(js_url, text):
 
     secrets = []
     seen_sec = set()
+    _sec_clf = None
+    try:
+        from ml_engine import SecretClassifier
+        _sec_clf = SecretClassifier()
+    except Exception:
+        _sec_clf = None
     for kind, rx in _SECRET_PATTERNS:
         for m in rx.finditer(text):
             val = m.group(1)
             if _is_placeholder(val):
                 continue
+            sec_meta = {}
+            if _sec_clf is not None and kind != "Private Key":
+                sc = _sec_clf.score_secret(val, context=kind)
+                if not sc["is_real_secret"] and kind == "Generic Secret/API Key":
+                    continue
+                sec_meta = {"ml_prob": sc["prob"], "entropy": sc["entropy"]}
             key = (kind, val)
             if key not in seen_sec:
                 seen_sec.add(key)
-                secrets.append({"kind": kind, "preview": _mask(val), "source": js_url})
+                item = {"kind": kind, "preview": _mask(val), "source": js_url}
+                item.update(sec_meta)
+                secrets.append(item)
 
-    s3 = sorted(set(_S3_RE.findall(text)))
+    s3 = sorted(set(_S3_RE.findall(text)) | set(_CUSTOM_S3_RE.findall(text)))
     internal_urls = sorted(set(_INTERNAL_URL_RE.findall(text)))
+
+    token_storage = []
+    seen_ts = set()
+    for m in _TOKEN_STORAGE_RE.finditer(text):
+        item = f"{m.group(1)}.setItem('{m.group(2)}')"
+        if item not in seen_ts:
+            seen_ts.add(item)
+            token_storage.append({"pattern": item, "source": js_url})
+
+    dom_sinks = []
+    seen_ds = set()
+    for m in _DOM_SINK_RE.finditer(text):
+        sink = m.group(1).rstrip("=( ")
+        if sink not in seen_ds:
+            seen_ds.add(sink)
+            dom_sinks.append({"sink": sink, "source": js_url})
 
     return {
         "endpoints": endpoints[:100],
         "secrets": secrets[:20],
         "s3": s3[:20],
         "internal_urls": internal_urls[:20],
+        "token_storage": token_storage[:20],
+        "dom_sinks": dom_sinks[:20],
     }
 
 
@@ -169,6 +219,8 @@ def scan_js_bundles(root, session, page_html="", crawl_pages=None, extra_wh=None
     sourcemaps = []
     s3_refs = []
     internal_refs = []
+    token_storage_refs = []
+    dom_sink_refs = []
 
     for u in urls:
         r = req(session, u, timeout=timeout)
@@ -183,6 +235,8 @@ def scan_js_bundles(root, session, page_html="", crawl_pages=None, extra_wh=None
         all_secrets.extend(res["secrets"])
         s3_refs.extend(res["s3"])
         internal_refs.extend(res["internal_urls"])
+        token_storage_refs.extend(res["token_storage"])
+        dom_sink_refs.extend(res["dom_sinks"])
 
         sm = check_sourcemap(u, text, session, timeout=timeout)
         if sm:
@@ -226,6 +280,30 @@ def scan_js_bundles(root, session, page_html="", crawl_pages=None, extra_wh=None
             fix="Hapus referensi host/IP internal dari build frontend production.",
         )
 
+    if token_storage_refs:
+        sample_ts = [x["pattern"] for x in token_storage_refs[:5]]
+        add_finding(
+            "MEDIUM",
+            "Token/sesi disimpan di Web Storage (localStorage/sessionStorage)",
+            f"{len(token_storage_refs)} pola penyimpanan token di client-side: {', '.join(sample_ts)}",
+            urlparse(token_storage_refs[0]["source"]).path,
+            confidence="confirmed",
+            proof={"token_storage": token_storage_refs[:20]},
+            fix="Pindahkan token autentikasi ke cookie HttpOnly, Secure, SameSite agar tidak dapat dicuri via XSS.",
+        )
+
+    if dom_sink_refs:
+        sample_ds = sorted({x["sink"] for x in dom_sink_refs})
+        add_finding(
+            "LOW",
+            "Sink DOM berisiko XSS di JS bundle",
+            f"Penggunaan sink DOM ({', '.join(sample_ds)}) ditemukan di {len(dom_sink_refs)} lokasi JS bundle",
+            urlparse(dom_sink_refs[0]["source"]).path,
+            confidence="heuristic",
+            proof={"dom_sinks": dom_sink_refs[:20]},
+            fix="Pastikan seluruh input HTML disanitasi ketat (mis. DOMPurify) sebelum dirender ke DOM.",
+        )
+
     if all_eps:
         log(f"JS Analyzer: {len(urls)} bundle -> {len(all_eps)} endpoint, {len(all_secrets)} secret, {len(sourcemaps)} sourcemap", "cyan")
 
@@ -236,4 +314,6 @@ def scan_js_bundles(root, session, page_html="", crawl_pages=None, extra_wh=None
         "sourcemaps": sourcemaps,
         "s3": s3_refs,
         "internal_urls": internal_refs,
+        "token_storage": token_storage_refs,
+        "dom_sinks": dom_sink_refs,
     }

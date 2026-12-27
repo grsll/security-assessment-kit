@@ -250,6 +250,9 @@ class VulnexApp(App):
                     with Horizontal(classes="chk-wrap"):
                         yield Label("Smuggle", classes="chk-lbl")
                         yield Switch(value=False, id="sw-smuggle")
+                    with Horizontal(classes="chk-wrap"):
+                        yield Label("Filter FP", classes="chk-lbl")
+                        yield Switch(value=False, id="sw-ml-filter")
 
                 with Horizontal(id="status-bar"):
                     yield Static("Ready · Select a preset, enter target URL, press Enter or Ctrl+R.", id="status-text")
@@ -271,7 +274,7 @@ class VulnexApp(App):
     def on_mount(self) -> None:
         self.query_one("#mod-list", ListView).index = 0
         self.query_one("#target-input", Input).focus()
-        self._log_activity("[bold #2ee6a8]vulnex TUI ready[/bold #2ee6a8] · engine initialized.")
+        self._log_activity("[bold #2ee6a8]vulnex TUI ready[/bold #2ee6a8] · engine + ML triage initialized.")
 
     def _log_activity(self, msg) -> None:
         self.query_one("#activity-log", RichLog).write(msg)
@@ -418,6 +421,7 @@ class VulnexApp(App):
         wayharvest = self.query_one("#sw-wayharvest", Switch).value
         brute = self.query_one("#sw-brute", Switch).value
         smuggle = self.query_one("#sw-smuggle", Switch).value
+        ml_filter_fp = self.query_one("#sw-ml-filter", Switch).value
         profile = str(self.query_one("#profile-select", Select).value or "generic")
 
         modules = None
@@ -494,6 +498,8 @@ class VulnexApp(App):
             wh_file=None,
             wh_limit=3000,
             smuggle=smuggle,
+            ml=True,
+            ml_filter_fp=ml_filter_fp,
             compare=None,
             guides=False,
             list_modules=False,
@@ -560,7 +566,14 @@ class VulnexApp(App):
 
             paths = {}
             if save_rep:
-                jpath, mpath, hpath, spath = vulnex.save_report(final_url, {"duration": elapsed, "threads": opts.threads})
+                jpath, mpath, hpath, spath = vulnex.save_report(
+                    final_url,
+                    {
+                        "duration": elapsed,
+                        "threads": opts.threads,
+                        "ml_filter_fp": bool(getattr(opts, "ml_filter_fp", False)),
+                    },
+                )
                 paths = {"json": jpath, "md": mpath, "html": hpath, "sarif": spath}
 
             self.call_from_thread(prog.update, total=100, progress=100)
@@ -576,7 +589,11 @@ class VulnexApp(App):
     def _populate_results(self, url: str, rows: list, elapsed: float, paths: dict) -> None:
         table = self.query_one("#res-table", DataTable)
         table.clear(columns=True)
-        table.add_columns("#", "SEV", "CONF", "TEMUAN", "DETAIL", "LOKASI")
+        has_ml = any(isinstance(f.get("ml"), dict) for f in rows)
+        if has_ml:
+            table.add_columns("#", "SEV", "CONF", "ML", "TEMUAN", "DETAIL", "LOKASI")
+        else:
+            table.add_columns("#", "SEV", "CONF", "TEMUAN", "DETAIL", "LOKASI")
         sev_styles = {
             "CRITICAL": "bold red",
             "HIGH": "bold dark_orange",
@@ -588,14 +605,17 @@ class VulnexApp(App):
             sev = f.get("sev", "INFO")
             conf = Text("✓", style="bold green") if f.get("confidence") == "confirmed" else Text("~", style="yellow")
             title = f.get("title", "") + (f" (x{f['count']})" if f.get("count", 1) > 1 else "")
-            table.add_row(
-                str(i),
-                Text(sev, style=sev_styles.get(sev, "white")),
-                conf,
+            row_cells = [str(i), Text(sev, style=sev_styles.get(sev, "white")), conf]
+            if has_ml:
+                ml_info = f.get("ml") or {}
+                ml_txt = f"{ml_info['ml_risk']}%" if "ml_risk" in ml_info else "-"
+                row_cells.append(Text(ml_txt, style="cyan" if ml_info.get("ml_risk", 0) >= 75 else "dim"))
+            row_cells.extend([
                 title[:48],
                 str(f.get("detail", ""))[:56],
                 str(f.get("path", ""))[:44],
-            )
+            ])
+            table.add_row(*row_cells)
 
         # Exploits table
         et = self.query_one("#exploit-table", DataTable)
@@ -612,6 +632,18 @@ class VulnexApp(App):
                     f.get("path", ""),
                 )
 
+        ml_rows = [f["ml"] for f in rows if isinstance(f.get("ml"), dict)]
+        extra_meta = {}
+        if ml_rows:
+            ml_tp = sum(1 for m in ml_rows if m.get("ml_label") == "true_positive")
+            ml_fp = sum(1 for m in ml_rows if m.get("ml_label") == "likely_fp")
+            extra_meta["ml_summary"] = {
+                "total": len(ml_rows),
+                "true_positive": ml_tp,
+                "review": len(ml_rows) - ml_tp - ml_fp,
+                "likely_fp": ml_fp,
+                "avg_risk": round(sum(m.get("ml_risk", 0) for m in ml_rows) / len(ml_rows), 1),
+            }
         payload = {
             "target": url,
             "counts": severity_counts(merged=True),
@@ -619,9 +651,14 @@ class VulnexApp(App):
             "module_tests": dict(core.MODULE_TESTS),
             "findings": rows,
             "duration": round(elapsed, 2),
+            "extra": extra_meta,
         }
         self._render_report_data(payload)
-        self._set_status(f"Done: [bold]{len(rows)}[/bold] findings · {core.TESTS['n']} reqs · {elapsed:.1f}s")
+        ml_stat = ""
+        if extra_meta.get("ml_summary"):
+            ms = extra_meta["ml_summary"]
+            ml_stat = f" · ML {ms['true_positive']} TP (avg {ms['avg_risk']}%)"
+        self._set_status(f"Done: [bold]{len(rows)}[/bold] findings · {core.TESTS['n']} reqs · {elapsed:.1f}s{ml_stat}")
         if paths:
             self._log_activity("[green]Saved reports:[/green] " + "  ".join(v for v in paths.values() if v))
 
@@ -634,6 +671,15 @@ class VulnexApp(App):
             f"[bold cyan]Path:[/] {f.get('path', '-')}",
             f"[bold cyan]Detail:[/] {f.get('detail', '')}",
         ]
+        if f.get("ml") and isinstance(f["ml"], dict):
+            ml = f["ml"]
+            lbl = ml.get("ml_label", "-")
+            lbl_col = "#2ee6a8" if lbl == "true_positive" else ("dim" if lbl == "likely_fp" else "yellow")
+            lines.append(
+                f"[bold cyan]ML Triage:[/] [{lbl_col}]{ml.get('ml_risk', 0)}% ({lbl})[/] · TP prob {ml.get('tp_prob', 0)}"
+            )
+            if ml.get("ml_reasons"):
+                lines.append(f"[bold cyan]ML Signals:[/] {', '.join(str(r) for r in ml['ml_reasons'])}")
         if f.get("tool"):
             lines.append(f"[bold cyan]Tool:[/] {f['tool']}")
         if f.get("fix"):
@@ -652,9 +698,17 @@ class VulnexApp(App):
         jlog.clear()
 
         counts = data.get("counts") or {}
+        sum_body = f"{counts_inline(counts)}\n\n{severity_bar(counts, 46)}"
+        ms = (data.get("extra") or {}).get("ml_summary")
+        if ms:
+            sum_body += (
+                f"\n\n[cyan]ML Triage:[/] [#2ee6a8]{ms.get('true_positive', 0)} TP[/] · "
+                f"[yellow]{ms.get('review', 0)} review[/] · "
+                f"[dim]{ms.get('likely_fp', 0)} likely-FP[/] (avg risk {ms.get('avg_risk', 0)}%)"
+            )
         dlog.write(
             Panel(
-                f"{counts_inline(counts)}\n\n{severity_bar(counts, 46)}",
+                sum_body,
                 title=f"Summary · {data.get('target', '')}",
                 border_style="cyan",
             )
@@ -672,10 +726,18 @@ class VulnexApp(App):
 
         findings = data.get("findings") or []
         if findings:
+            has_ml = any(isinstance(f.get("ml"), dict) for f in findings)
             ft = RichTable(title=f"Findings ({len(findings)})", show_lines=False)
-            ft.add_column("SEV"); ft.add_column("Title"); ft.add_column("Path")
+            ft.add_column("SEV")
+            if has_ml:
+                ft.add_column("ML", justify="right")
+            ft.add_column("Title"); ft.add_column("Path")
             for f in findings[:40]:
-                ft.add_row(f.get("sev", ""), f.get("title", ""), f.get("path", ""))
+                if has_ml:
+                    ml_r = (f.get("ml") or {}).get("ml_risk")
+                    ft.add_row(f.get("sev", ""), f"{ml_r}%" if ml_r is not None else "-", f.get("title", ""), f.get("path", ""))
+                else:
+                    ft.add_row(f.get("sev", ""), f.get("title", ""), f.get("path", ""))
             dlog.write(ft)
 
         jlog.write(RichJSON.from_data(data))

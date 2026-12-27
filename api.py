@@ -63,7 +63,7 @@ STACK_MARKERS = [
 ]
 
 
-def discover_api(root, session, threads=30, timeout=8):
+def discover_api(root, session, threads=30, timeout=8, anom_det=None):
     endpoints = []
     paths = []
     for p in API_PATHS + profile_extra("api"):
@@ -88,6 +88,20 @@ def discover_api(root, session, threads=30, timeout=8):
             results.append((path, r.status_code, ctype, len(r.content), r.text[:20000] if is_json else "", r))
 
     for path, code, ctype, size, text, r in results:
+        if anom_det is not None and r is not None:
+            _abody = (r.text or "")[:8000]
+            _anom = anom_det.score_response(code, _abody)
+            if code >= 500 and _anom.get("is_anomalous") and any("error_tokens" in s for s in _anom.get("signals", [])):
+                add_finding(
+                    "MEDIUM",
+                    "Anomali respons HTTP / error leak (ML)",
+                    f"HTTP {code} ({', '.join(_anom['signals'][:4])}) skor={_anom['anomaly_score']}",
+                    path,
+                    confidence="suspected",
+                    proof={"anomaly": _anom},
+                )
+            elif code in (200, 401, 403, 404):
+                anom_det.fit_sample(code, _abody)
         if code == 404 or code == 405:
             continue
         if code == 500 or code == 502 or code == 503:
@@ -107,18 +121,35 @@ def discover_api(root, session, threads=30, timeout=8):
             contact = [k for k in CONTACT_KEYS if f'"{k}' in blob]
             if pii:
                 add_finding("HIGH", "PII publik tanpa auth", f"JSON terbuka mengandung: {', '.join(pii[:8])}", path, confidence="confirmed")
-            elif contact:
-                add_finding("INFO", "Data kontak publik", f"field: {', '.join(contact[:8])}", path)
-            elif size > 2048 or (isinstance(data, list) and len(data) > 5):
-                if isinstance(data, list):
-                    n = f"{len(data)} record"
-                elif isinstance(data, dict):
-                    n = f"{len(data)} field"
-                else:
-                    n = "?"
-                add_finding("INFO", "Data publik mudah di-dump", f"{size}B, {n}", path)
             else:
-                log(f"200 JSON {path} ({size}B)", "cyan")
+                ml_pii = None
+                if data is not None:
+                    try:
+                        from ml_engine import PIIClassifier
+                        ml_pii = PIIClassifier().scan_json_pii(data)
+                    except Exception:
+                        ml_pii = None
+                if ml_pii and ml_pii.get("has_pii"):
+                    add_finding(
+                        "HIGH",
+                        "Kebocoran PII Publik (ML)",
+                        f"JSON terbuka mengandung field sensitif: {', '.join(ml_pii['fields'][:8])} (skor {ml_pii['max_prob']})",
+                        path,
+                        confidence="confirmed",
+                        proof={"ml_pii_fields": ml_pii["fields"][:10], "scores": ml_pii["scores"]},
+                    )
+                elif contact:
+                    add_finding("INFO", "Data kontak publik", f"field: {', '.join(contact[:8])}", path)
+                elif size > 2048 or (isinstance(data, list) and len(data) > 5):
+                    if isinstance(data, list):
+                        n = f"{len(data)} record"
+                    elif isinstance(data, dict):
+                        n = f"{len(data)} field"
+                    else:
+                        n = "?"
+                    add_finding("INFO", "Data publik mudah di-dump", f"{size}B, {n}", path)
+                else:
+                    log(f"200 JSON {path} ({size}B)", "cyan")
         elif code in (400, 422):
             if re.search(r"(?i)wajib|required|missing|param|invalid", text):
                 add_finding("INFO", "Endpoint aktif (butuh parameter)", f"HTTP {code}: {text[:90]}", path, confidence="confirmed")
@@ -519,6 +550,14 @@ def check_enumeration(root, endpoints, session, limit=500, timeout=10):
                 for k in obj:
                     if k.lower() in PII_KEYS:
                         pii.add(k)
+            if not pii:
+                try:
+                    from ml_engine import PIIClassifier
+                    ml_pii = PIIClassifier().scan_json_pii(list(collected.values()))
+                    if ml_pii.get("has_pii"):
+                        pii.update(ml_pii["fields"][:8])
+                except Exception:
+                    pass
             add_finding("HIGH", "Enumerasi kunci ID (dump massal)",
                         f"{ep}: {len(collected)} record unik dalam {scanned} scan (field `{field}`)"
                         + (f" | PII: {', '.join(sorted(pii))}" if pii else ""),

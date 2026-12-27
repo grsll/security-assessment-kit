@@ -247,11 +247,18 @@ def log(msg, style="white"):
     del LOG_LINES[:-400]
 
 
+
+def get_cvss(sev):
+    return {"CRITICAL": 9.8, "HIGH": 7.5, "MEDIUM": 5.0, "LOW": 3.0, "INFO": 0.0}.get(sev.upper(), 0.0)
+
+
 def add_finding(sev, title, detail, path="", extra=None, exploit=None, fix=None,
                 confidence="suspected", proof=None):
     g = EXPLOIT_GUIDE.get(title, {})
+    sev = sev.upper()
     item = {
         "sev": sev,
+        "cvss": get_cvss(sev),
         "title": title,
         "detail": detail,
         "path": path,
@@ -263,9 +270,13 @@ def add_finding(sev, title, detail, path="", extra=None, exploit=None, fix=None,
         "proof": proof or {},
     }
     with _LOCK:
-        if not any(f["title"] == title and f["path"] == path for f in FINDINGS):
+        # Better Dedup: Title + normalized path (no query params in path key for some vulns)
+        # but keep params for SQLi/XSS.
+        dedup_path = path.split("?")[0] if sev not in ("HIGH", "CRITICAL") else path
+        if not any(f["title"] == title and (f.get("path") or "").split("?")[0] == dedup_path.split("?")[0] for f in FINDINGS):
             FINDINGS.append(item)
     log(f"{badge(sev)} {title}" + (f"  [dim]{path}[/dim]" if path else ""), "white")
+
 
 
 VOLATILE_RES = [

@@ -96,3 +96,43 @@ def probe_paths(root, paths, session=None, concurrency=60, timeout=6, headers=No
             if out:
                 found.append(out)
     return found
+
+
+async def _async_dns_probe(names, concurrency=60):
+    sem = asyncio.Semaphore(concurrency)
+    results = []
+    async def one(sub, domain):
+        name = f"{sub}.{domain}"
+        tick()
+        async with sem:
+            try:
+                ips = await asyncio.to_thread(socket.getaddrinfo, name, None)
+                return (name, ips[0][4][0] if ips else "?")
+            except Exception:
+                return None
+    return results
+
+async def resolve_subdomains(domain, subdomains, concurrency=60):
+    import socket
+    sem = asyncio.Semaphore(concurrency)
+    found = []
+    async def one(sub):
+        tick()
+        name = f"{sub}.{domain}"
+        async with sem:
+            try:
+                ips = await asyncio.to_thread(socket.getaddrinfo, name, None)
+                return (name, ips[0][4][0] if ips else "?")
+            except Exception:
+                return None
+    tasks = [one(s) for s in subdomains]
+    for out in await asyncio.gather(*tasks):
+        if out:
+            found.append(out)
+    return found
+
+def dns_enum(domain, subdomains, concurrency=60):
+    try:
+        return asyncio.run(resolve_subdomains(domain, subdomains, concurrency))
+    except Exception:
+        return []

@@ -112,6 +112,40 @@ class TestTui(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_tui_and_workbench_ml_display(self):
+        import asyncio
+        from tui_app import VulnexApp
+
+        core.add_finding("CRITICAL", "SQL Injection", "error-based", "/api/login", confidence="confirmed")
+        core.FINDINGS[0]["ml"] = {
+            "tp_prob": 0.96,
+            "ml_risk": 94,
+            "ml_label": "true_positive",
+            "ml_reasons": ["confirmed", "proof_present"],
+        }
+        buf = io.StringIO()
+        con = Console(file=buf, width=120, force_terminal=False, color_system=None)
+        with patch.object(tui, "console", con):
+            tui.print_summary("https://example.com", 2.0)
+        self.assertIn("ML Triage:", buf.getvalue())
+        self.assertIn("94%", buf.getvalue())
+
+        async def _run():
+            app = VulnexApp()
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                opts = app._build_opts("")
+                self.assertTrue(opts.ml)
+                self.assertFalse(opts.ml_filter_fp)
+
+                rows = core.merge_findings()
+                app._populate_results("https://example.com", rows, 1.5, {})
+                table = app.query_one("#res-table")
+                self.assertIn("ML", [str(c.label) for c in table.columns.values()])
+                app._show_finding_detail(rows[0])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

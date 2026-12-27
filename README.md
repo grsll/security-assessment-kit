@@ -58,6 +58,8 @@ Output selalu jatuh ke `$(pwd)/.workdir/` (reports + loot) — sama seperti nucl
 | `--browser` | aktifkan headless DOM/SPA analyzer (Playwright jika terpasang, fallback static) |
 | `--webhook URL` / `--no-db` | kirim ringkasan & temuan baru ke webhook; riwayat/diff tersimpan di `.workdir/vulnex.db` |
 | `--tui` | buka interactive Textual TUI workbench |
+| `--no-ml` / `--ml-filter-fp` | matikan ML engine atau pisahkan temuan *likely-FP* dari laporan utama |
+| `--ml-model FILE` / `--ml-train` | pakai file model ML custom atau latih ulang model dari `.workdir/reports/` |
 
 ## Modul
 - `crawler.py` — crawler + param miner + OpenAPI parser → umpan ke injeksi
@@ -81,6 +83,7 @@ Output selalu jatuh ke `$(pwd)/.workdir/` (reports + loot) — sama seperti nucl
 - `store.py` — riwayat scan & continuous diff di SQLite (`.workdir/vulnex.db`) + webhook alert
 - `browser_dom.py` — headless SPA crawler & DOM XSS sink/source analyzer (`--browser`)
 - `async_engine.py` — probe path paralel (`httpx` async jika tersedia, fallback thread pool)
+- `ml_engine.py` — ML engine pure-Python (zero external deps): `FindingClassifier` (Naive Bayes + online learning), `TargetPrioritizer` (Logistic Regression), `ModulePrioritizer`, `ResponseAnomalyDetector` (Welford Z-score), `SecretClassifier` (Shannon entropy), dan `PIIClassifier` (deteksi PII kontekstual)
 - `checks.py` / `api.py` — global WAF block guard (`is_waf_block`), context-aware XSS, multi-round time-based SQLi, dan baseline check pada XFF rate-limit
 - laporan: `.workdir/reports/*.{html,md,json,sarif}` (HTML = deliverable pentest, lengkap dengan `curl_poc`)
 

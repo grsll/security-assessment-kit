@@ -35,11 +35,18 @@ def check_security_headers(url, session):
         ("referrer-policy", "LOW", "Referrer-Policy hilang"),
         ("permissions-policy", "LOW", "Permissions-Policy hilang"),
     ]
+    _hdr_fixes = {
+        "strict-transport-security": "Tambahkan header Strict-Transport-Security: max-age=31536000; includeSubDomains.",
+        "content-security-policy": "Terapkan Content-Security-Policy yang ketat untuk membatasi sumber script/style.",
+        "x-content-type-options": "Tambahkan header X-Content-Type-Options: nosniff.",
+        "referrer-policy": "Tambahkan header Referrer-Policy: strict-origin-when-cross-origin.",
+        "permissions-policy": "Tambahkan header Permissions-Policy untuk membatasi fitur browser.",
+    }
     for k, sev, msg in checks:
         if k not in h:
             if k == "strict-transport-security" and urlparse(url).scheme != "https":
                 continue
-            add_finding(sev, msg, f"Header `{k}` tidak ada pada respons", urlparse(url).path or "/")
+            add_finding(sev, msg, f"Header `{k}` tidak ada pada respons", urlparse(url).path or "/", fix=_hdr_fixes.get(k, ""))
     if "x-powered-by" in h:
         add_finding("INFO", "Info teknologi bocor", f"X-Powered-By: {h['x-powered-by']}")
     if "server" in h and re.search(r"\d", h["server"]):
@@ -57,7 +64,8 @@ def check_security_headers(url, session):
         if "data:" in csp:
             weak.append("data:")
         if weak:
-            add_finding("MEDIUM", "CSP lemah", "Mengandung: " + ", ".join(weak), urlparse(url).path or "/")
+            add_finding("MEDIUM", "CSP lemah", "Mengandung: " + ", ".join(weak), urlparse(url).path or "/",
+                        fix="Hapus 'unsafe-inline'/'unsafe-eval'/wildcard dari CSP dan gunakan nonce atau hash.")
         else:
             log("CSP tampak ketat", "green")
 
@@ -394,6 +402,25 @@ def handle_service(p, name, banner):
         log(f"Port {p} ({name}) terbuka" + (f" — {bstr[:50]}" if bstr else ""), "cyan")
 
 
+
+def passive_subdomains(d, t=15):
+    try:
+        import json, urllib.request, urllib.parse
+        url = "https://crt.sh/?q=%25." + urllib.parse.quote(d) + "&output=json"
+        req = urllib.request.Request(url, headers={"User-Agent": "vulnex/3.0"})
+        with urllib.request.urlopen(req, timeout=t) as r:
+            rows = json.loads(r.read().decode("utf-8", "replace"))
+        out = set()
+        for row in rows:
+            for name in row.get("name_value", "").splitlines():
+                name = name.strip().lower().lstrip("*.")
+                if name.endswith("." + d) and name != d:
+                    out.add(name)
+        return sorted(out)
+    except Exception:
+        return []
+
+
 def subdomain_enum(domain, timeout=2.0, threads=60):
     found = []
     wildcard = False
@@ -424,10 +451,14 @@ def subdomain_enum(domain, timeout=2.0, threads=60):
         except Exception:
             return None
 
-    with cf.ThreadPoolExecutor(max_workers=threads) as ex:
-        for out in ex.map(probe, SUBDOMAINS):
-            if out:
-                found.append(out)
+    all_subs = list(set(SUBDOMAINS) | set(passive_subdomains(domain)))
+    import async_engine
+    found = async_engine.dns_enum(domain, all_subs, concurrency=threads)
+    if not found:
+        with cf.ThreadPoolExecutor(max_workers=threads) as ex:
+            for out in ex.map(probe, all_subs):
+                if out:
+                    found.append(out)
     if wildcard and fake_ips:
         before = len(found)
         found = [(n, i) for n, i in found if i not in fake_ips]

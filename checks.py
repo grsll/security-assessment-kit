@@ -204,10 +204,10 @@ def check_ssti(url, session, timeout=10):
                 continue
             proofs.append(pay)
         if len(proofs) >= 2:
-            add_finding("CRITICAL", "SSTI (Server-Side Template Injection)", f"Param `{name}` mengevaluasi {len(proofs)} ekspresi ({', '.join(proofs)})", urlparse(base).path, {"payloads": proofs}, confidence="confirmed")
+            add_finding("CRITICAL", "SSTI (Server-Side Template Injection)", f"Param `{name}` mengevaluasi {len(proofs)} ekspresi ({', '.join(proofs)})", urlparse(base).path, {"param": name, "method": "GET", "payloads": proofs}, confidence="confirmed")
             return True
         if len(proofs) == 1:
-            add_finding("MEDIUM", "SSTI (perlu verifikasi)", f"Param `{name}`: 1 ekspresi ({proofs[0]}) dievaluasi", urlparse(base).path, {"payloads": proofs}, confidence="suspected")
+            add_finding("MEDIUM", "SSTI (perlu verifikasi)", f"Param `{name}`: 1 ekspresi ({proofs[0]}) dievaluasi", urlparse(base).path, {"param": name, "method": "GET", "payloads": proofs}, confidence="suspected")
     log("SSTI: tidak terdeteksi", "green")
     return False
 
@@ -978,6 +978,6 @@ def check_post_injection(targets, session, timeout=10, safe=False):
             add_finding("CRITICAL", "SSTI (POST)",
                         f"Param POST `{p}` mengevaluasi `{{7*7}}` -> `49`",
                         urlparse(u).path, confidence="confirmed",
-                        proof={"param": p, "kind": t["kind"]})
+                        proof={"param": p, "kind": t["kind"], "method": "POST"})
             hit = True
     return hit

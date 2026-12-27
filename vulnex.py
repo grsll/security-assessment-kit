@@ -62,20 +62,37 @@ import checkpoint as ckpt_mod
 import templates as tpl_mod
 import store as store_mod
 import browser_dom as dom_mod
+import ml_engine as ml_mod
 from pathlib import Path
 
 
-def _wayfindings(wh):
-    """Findings dari hasil harvest arsip."""
+def _wayfindings(wh, session=None, timeout=8):
+    """Findings dari hasil harvest arsip + verifikasi pasif apakah path masih hidup (200)."""
     if not isinstance(wh, dict):
         return
     inter = wh.get("interesting") or []
     if inter:
-        sample = ", ".join(inter[:6])
+        live_200 = []
+        if session is not None:
+            from core import is_soft404, req as _req
+            for u in inter[:12]:
+                r = _req(session, u, method="HEAD", allow_redirects=False, timeout=timeout)
+                if r is not None and r.status_code == 405:
+                    r = _req(session, u, method="GET", allow_redirects=False, timeout=timeout)
+                if r is not None and r.status_code == 200 and not is_soft404(r):
+                    live_200.append(u)
+        sample = ", ".join((live_200 or inter)[:6])
+        conf = "confirmed" if live_200 else "suspected"
+        det = (
+            f"{len(live_200)}/{min(len(inter), 12)} path arsip masih aktif (200 OK): {sample}"
+            if live_200 else
+            f"{len(inter)} path menarik pernah diarsipkan: {sample}"
+        )
         add_finding("MEDIUM", "Path sensitif ter-arsip (Wayback/CC)",
-                    f"{len(inter)} path menarik pernah diarsipkan: {sample}",
-                    "", confidence="suspected",
-                    proof={"count": len(inter), "sample": inter[:20]})
+                    det,
+                    "", confidence=conf,
+                    proof={"count": len(inter), "live_200": live_200, "sample": inter[:20]},
+                    fix="Tinjau path arsip sensitif; pastikan endpoint admin/backup/config sudah dihapus atau dibatasi auth.")
     sec = wh.get("secrets") or []
     if sec:
         add_finding("HIGH", "Secret ter-ekspos di URL ter-arsip",
@@ -101,7 +118,7 @@ SHOW_GUIDES = {"on": False}
 
 ALL_MODULES = ["subdomain", "ports", "dirs", "sensitive", "crawl", "js", "templates", "inj", "misconfig",
                "api", "abuse", "authz", "framework", "adaptive", "enum", "s3", "wp",
-               "crypto", "race", "cache", "cve", "smuggle", "oob", "brute", "extra"]
+               "crypto", "race", "cache", "cve", "smuggle", "oob", "brute", "extra", "ml"]
 
 
 def want(opts, name):
@@ -129,6 +146,26 @@ class _NullLive:
 
     def update(self, *a, **k):
         pass
+
+
+
+def _load_plugins(plugins_dir):
+    import os, importlib.util
+    if not os.path.isdir(plugins_dir):
+        return
+    for fname in sorted(os.listdir(plugins_dir)):
+        if not fname.endswith(".py") or fname.startswith("_"):
+            continue
+        fpath = os.path.join(plugins_dir, fname)
+        try:
+            spec = importlib.util.spec_from_file_location(fname[:-3], fpath)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if hasattr(mod, "register"):
+                mod.register()
+                log(f"[+] Plugin dimuat: {fname}", "green")
+        except Exception as e:
+            log(f"[!] Plugin gagal {fname}: {e}", "yellow")
 
 
 def run_scan(url, opts, on_progress=None):
@@ -177,6 +214,13 @@ def run_scan(url, opts, on_progress=None):
     session = make_session(timeout=opts.timeout, proxy=getattr(opts, "proxy", None),
                            pool=max(40, opts.threads), delay=getattr(opts, "rate", 0.0),
                            jitter=getattr(opts, "jitter", 0.0), headers=hdrs)
+    if getattr(opts, "login_user", None) and getattr(opts, "login_pass", None):
+        import auth_login
+        auth_login.auto_login(root, session, opts.login_user, opts.login_pass, timeout=opts.timeout)
+    # Load plugins
+    plugins_dir = getattr(opts, "plugins_dir", "plugins")
+    if plugins_dir:
+        _load_plugins(plugins_dir)
     set_tokens(tok, getattr(opts, "token_admin", None))
     set_excludes(getattr(opts, "exclude", None))
     set_scope(getattr(opts, "scope", None))
@@ -196,9 +240,13 @@ def run_scan(url, opts, on_progress=None):
         log(f"[+] profil wordlist: {opts.profile}", "cyan")
     oob = None
     if getattr(opts, "oob", False):
-        oob = oob_mod.OOB(base=opts.oob_server, timeout=opts.timeout, session=session)
-        if not oob.register():
-            oob = None
+        if getattr(opts, "oob_server", "") in ("local", "self", "127.0.0.1"):
+            oob = oob_mod.LocalOOB(port=8999)
+            oob.start()
+        else:
+            oob = oob_mod.OOB(base=opts.oob_server, timeout=opts.timeout, session=session)
+            if not oob.register():
+                oob = None
     stage.quiet = getattr(opts, "quiet", False)
     stage.silent = on_progress is not None
     scan_start = time.time()
@@ -239,6 +287,19 @@ def run_scan(url, opts, on_progress=None):
         fp = recon.tech_fingerprint(url, session, resp) or {}
         techs = fp.get("tech", [])
         prof = adaptive.build_profile(url, session, resp, timeout=opts.timeout)
+        ml_plan = None
+        anom_det = None
+        if getattr(opts, "ml", True):
+            ml_plan = ml_mod.ModulePrioritizer().plan(prof, techs)
+            anom_det = ml_mod.ResponseAnomalyDetector()
+            if resp is not None:
+                anom_det.fit_sample(resp.status_code, resp.text or "")
+            log(
+                f"[ML] Prioritas modul: boost={','.join(ml_plan['boosted'][:5]) or '-'} | "
+                f"skip/low={','.join(ml_plan['deprioritized'][:4]) or '-'}"
+                + (" | WAF-caution" if ml_plan["waf_caution"] else ""),
+                "cyan",
+            )
         set_module("recon")
         recon.analyze_html(url, session, resp)
         recon.check_host_header(url, session)
@@ -295,7 +356,7 @@ def run_scan(url, opts, on_progress=None):
                         wh_data = wh_mod.load(opts.wh_file)
                         log(f"Wayharvest: muat {opts.wh_file} -> "
                             f"{len(wh_data.get('urls') or [])} URL", "cyan")
-                        _wayfindings(wh_data)
+                        _wayfindings(wh_data, session=session, timeout=opts.timeout)
                     except Exception as exc:
                         log(f"Wayharvest: gagal muat {opts.wh_file}: {exc}", "red")
                 elif getattr(opts, "wayharvest", False):
@@ -309,7 +370,7 @@ def run_scan(url, opts, on_progress=None):
                     log(f"Wayharvest: {len(wh_data.get('urls') or [])} URL, "
                         f"{len(wh_data.get('params') or [])} param, "
                         f"{len(wh_data.get('interesting') or [])} path menarik -> {out}", "cyan")
-                    _wayfindings(wh_data)
+                    _wayfindings(wh_data, session=session, timeout=opts.timeout)
                     prog("WAYHARVEST")
                 openapi_doc = crawler_mod.parse_openapi(root, session, timeout=opts.timeout)
                 targets, crawl_data = crawler_mod.injection_targets(
@@ -329,7 +390,7 @@ def run_scan(url, opts, on_progress=None):
             if want(opts, "api"):
                 stage("API DISCOVERY + HARVEST DARI JS")
                 set_module("api-discovery")
-                api_endpoints = api.discover_api(root, session, threads=max(opts.threads, 30))
+                api_endpoints = api.discover_api(root, session, threads=max(opts.threads, 30), anom_det=anom_det)
                 harvested = recon.harvest_endpoints(url, session)
                 all_eps = list(dict.fromkeys(api_endpoints + harvested))
                 prog("API DISCOVERY")
@@ -359,6 +420,15 @@ def run_scan(url, opts, on_progress=None):
                     all_eps = list(dict.fromkeys(all_eps + dom_res["endpoints"]))
                 prog("BROWSER-DOM")
 
+            if getattr(opts, "ml", True):
+                _prioritizer = ml_mod.TargetPrioritizer()
+                if targets:
+                    targets = _prioritizer.rank_targets(targets)
+                if all_eps:
+                    all_eps = _prioritizer.rank_endpoints(all_eps)
+                if targets or all_eps:
+                    log(f"[ML] Prioritasi target: {len(targets)} param, {len(all_eps)} endpoint diurutkan berdasar risiko", "cyan")
+
             if want(opts, "inj"):
                 stage("VULN: SQLi / XSS / LFI")
                 set_module("inj")
@@ -370,7 +440,8 @@ def run_scan(url, opts, on_progress=None):
             if want(opts, "inj"):
                 stage("VULN: propagasi param ke injeksi")
                 _hit = {"sqli": False, "xss": False, "ssti": False, "lfi": False, "cmdi": False, "ssrf": False}
-                for t in targets[:10]:
+                _prop_limit = 6 if (ml_plan and ml_plan.get("waf_caution")) else 10
+                for t in targets[:_prop_limit]:
                     _base = t["url"].split("?")[0]
                     bu = checks.inject_query(_base, get_params(t["url"]), t["param"], "1")
                     if not _hit["sqli"]:
@@ -508,6 +579,14 @@ def run_scan(url, opts, on_progress=None):
                 stage("S3 BUCKET ANON + ERROR FINGERPRINT")
                 set_module("s3")
                 api.check_s3(url, session, safe=getattr(opts, "safe", False))
+                _js_s3 = (locals().get("js_res") or {}).get("s3") or []
+                _seen_s3 = {url.rstrip("/")}
+                for _s3u in _js_s3[:5]:
+                    _cand = _s3u if str(_s3u).startswith(("http://", "https://")) else f"https://{_s3u}"
+                    _base = _cand.rstrip("/")
+                    if _base not in _seen_s3:
+                        _seen_s3.add(_base)
+                        api.check_s3(_cand, session, safe=getattr(opts, "safe", False))
                 api.check_error_fingerprint(root, session)
                 prog("S3/ERROR")
 
@@ -527,7 +606,10 @@ def run_scan(url, opts, on_progress=None):
                 set_module("auth-wordpress")
                 checks.check_basic_auth(root, session, ["/", "/admin", "/login", "/wp-admin/", "/manager/html", "/phpmyadmin/"], tries=14)
                 body = resp.text if resp is not None else ""
-                if "wp-content" in body or "wp-includes" in body or "wordpress" in body.lower():
+                _wp_deprio = bool(ml_plan and "wp" in ml_plan.get("deprioritized", []) and not getattr(opts, "modules", None))
+                if _wp_deprio:
+                    log("[ML] Skip check_wp (stack non-WordPress)", "dim")
+                elif "wp-content" in body or "wp-includes" in body or "wordpress" in body.lower():
                     checks.check_wp(root, session)
                 prog("AUTH/WORDPRESS")
 
@@ -553,6 +635,17 @@ def run_scan(url, opts, on_progress=None):
             oob.report(hits)
             oob.close()
             prog("OOB-WAIT")
+
+        if getattr(opts, "ml", True) and FINDINGS:
+            _ml_path = getattr(opts, "ml_model", None) or ".workdir/ml_model.json"
+            _ml_sum = ml_mod.triage_findings(FINDINGS, model_path=_ml_path)
+            _learned = ml_mod.reinforce_from_findings(FINDINGS, model_path=_ml_path)
+            log(
+                f"[ML] Triage: {_ml_sum['true_positive']} TP, {_ml_sum['review']} review, "
+                f"{_ml_sum['likely_fp']} likely-FP (avg risk {_ml_sum['avg_risk']}%"
+                + (f", +{_learned} learned" if _learned else "") + ")",
+                "cyan",
+            )
 
         try:
             ckpt_mod.save_checkpoint(url, completed_stages, FINDINGS, done=True)
@@ -580,6 +673,25 @@ def save_report(url, extra=None):
             poc = req_imp.finding_curl_poc(url, f)
             if poc:
                 f["curl_poc"] = poc
+    extra_data = dict(extra or {})
+    if any(isinstance(f.get("ml"), dict) for f in merged):
+        ml_tp = sum(1 for f in merged if (f.get("ml") or {}).get("ml_label") == "true_positive")
+        ml_fp = sum(1 for f in merged if (f.get("ml") or {}).get("ml_label") == "likely_fp")
+        ml_rev = len(merged) - ml_tp - ml_fp
+        avg_r = round(sum((f.get("ml") or {}).get("ml_risk", 0) for f in merged) / len(merged), 1)
+        extra_data["ml_summary"] = {
+            "total": len(merged),
+            "true_positive": ml_tp,
+            "review": ml_rev,
+            "likely_fp": ml_fp,
+            "avg_risk": avg_r,
+        }
+        if extra_data.pop("ml_filter_fp", False):
+            kept = [f for f in merged if (f.get("ml") or {}).get("ml_label") != "likely_fp"]
+            filtered = [f for f in merged if (f.get("ml") or {}).get("ml_label") == "likely_fp"]
+            extra_data["ml_filtered_count"] = len(filtered)
+            extra_data["ml_filtered_titles"] = [f"{f['sev']}:{f['title']}@{f['path']}" for f in filtered]
+            merged = kept
     payload = {
         "target": url,
         "scanned_at": datetime.now().isoformat(),
@@ -587,24 +699,36 @@ def save_report(url, extra=None):
         "tests_run": TESTS["n"],
         "module_tests": dict(MODULE_TESTS),
         "findings": merged,
-        "extra": extra or {},
+        "extra": extra_data,
     }
     jpath = "./.workdir/reports/" + host + "_" + ts + ".json"
     with open(jpath, "w") as fh:
         json.dump(payload, fh, indent=2)
     mpath = "./.workdir/reports/" + host + "_" + ts + ".md"
+    has_ml = any(isinstance(f.get("ml"), dict) for f in merged)
     with open(mpath, "w") as fh:
         conf = sum(1 for f in merged if f.get("confidence") == "confirmed")
         fh.write(f"# Security Scan Report\n\n- Target: `{url}`\n- Waktu: {payload['scanned_at']}\n"
                  f"- Total tes: {TESTS['n']}\n- Skor: {payload['counts']}\n"
-                 f"- Temuan: {len(merged)} ({conf} confirmed, {len(merged) - conf} suspected)\n\n")
-        fh.write("## Tes per modul\n\n| Modul | Request |\n|---|---|\n")
+                 f"- Temuan: {len(merged)} ({conf} confirmed, {len(merged) - conf} suspected)\n")
+        if extra_data.get("ml_summary"):
+            ms = extra_data["ml_summary"]
+            fh.write(f"- ML Triage: {ms['true_positive']} TP, {ms['review']} review, {ms['likely_fp']} likely-FP (avg risk {ms['avg_risk']}%)\n")
+        fh.write("\n## Tes per modul\n\n| Modul | Request |\n|---|---|\n")
         for m, n in sorted(MODULE_TESTS.items(), key=lambda x: -x[1]):
             fh.write(f"| {m} | {n} |\n")
-        fh.write("\n## Temuan\n\n| # | SEV | Conf | Temuan | Detail | Path |\n|---|-----|------|--------|--------|------|\n")
+        if has_ml:
+            fh.write("\n## Temuan\n\n| # | SEV | Conf | ML | Temuan | Detail | Path |\n|---|-----|------|----|--------|--------|------|\n")
+        else:
+            fh.write("\n## Temuan\n\n| # | SEV | Conf | Temuan | Detail | Path |\n|---|-----|------|--------|--------|------|\n")
         for i, f in enumerate(merged, 1):
             det = f["detail"] + (f" (x{f['count']})" if f.get("count", 1) > 1 else "")
-            fh.write(f"| {i} | {f['sev']} | {f.get('confidence','suspected')} | {f['title']} | {det} | `{f['path']}` |\n")
+            if has_ml:
+                ml_info = f.get("ml") or {}
+                ml_col = f"{ml_info['ml_risk']}%" if "ml_risk" in ml_info else "-"
+                fh.write(f"| {i} | {f['sev']} | {f.get('confidence','suspected')} | {ml_col} | {f['title']} | {det} | `{f['path']}` |\n")
+            else:
+                fh.write(f"| {i} | {f['sev']} | {f.get('confidence','suspected')} | {f['title']} | {det} | `{f['path']}` |\n")
         fh.write("\n## Panduan Eksploitasi\n\n")
         for i, f in enumerate(merged, 1):
             if f.get("exploit"):
@@ -649,14 +773,22 @@ def _write_html(path, url, rows, payload, conf_n):
         f'<div class="l">{k.title()}</div></div>'
         for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"))
 
+    has_ml = any(isinstance(f.get("ml"), dict) for f in rows)
     trs = []
     for i, f in enumerate(rows, 1):
         col = sev_color.get(f["sev"], "#666")
         conf = "✓" if f.get("confidence") == "confirmed" else "?"
+        ml_td = ""
+        if has_ml:
+            ml_info = f.get("ml") or {}
+            ml_val = f"{ml_info['ml_risk']}%" if "ml_risk" in ml_info else "-"
+            ml_td = f'<td class="mono">{_h.escape(ml_val)}</td>'
         trs.append(
             f'<tr><td class="dim">{i}</td>'
             f'<td><span class="sev" style="background:{col}">{f["sev"][:4]}</span></td>'
             f'<td class="c">{conf}</td>'
+            f'{ml_td}'
+            f'<td class="mono">{f.get("cvss", "-")}</td>'
             f'<td><b>{_h.escape(f["title"])}</b></td>'
             f'<td>{_h.escape(f["detail"][:220])}</td>'
             f'<td class="mono">{_h.escape(f["path"])}</td></tr>')
@@ -724,14 +856,25 @@ footer{{margin-top:36px;color:#4f5d75;font-size:11.5px;border-top:1px solid #1f2
 <div class="target">Target <b>{_h.escape(url)}</b></div>
 <div class="cards">{cards}</div>
 <div class="meta"><span>{len(rows)} temuan · {conf_n} confirmed</span><span>{payload['tests_run']} tes</span>
-<span>{_h.escape(payload['scanned_at'][:19].replace('T',' '))}</span></div>
+<span>{_h.escape(payload['scanned_at'][:19].replace('T',' '))}</span>{f"<span>ML: {payload['extra']['ml_summary']['true_positive']} TP · avg {payload['extra']['ml_summary']['avg_risk']}%</span>" if (payload.get('extra') or {}).get('ml_summary') else ''}</div>
 <h2>Temuan</h2>
-<table><thead><tr><th>#</th><th>Sev</th><th>OK</th><th>Temuan</th><th>Detail</th><th>Lokasi</th></tr></thead>
+<input id="q" placeholder="Filter temuan (ketik kata kunci)..." style="width:100%;padding:8px 10px;margin:0 0 12px;background:#111832;border:1px solid #1f2a44;border-radius:8px;color:#e6edf3;font-size:13px">
+<table id="tbl"><thead><tr><th>#</th><th>Sev</th><th>OK</th>{'<th>ML</th>' if has_ml else ''}<th>CVSS</th><th>Temuan</th><th>Detail</th><th>Lokasi</th></tr></thead>
 <tbody>{''.join(trs)}</tbody></table>
 <h2>Detail &amp; eksploitasi</h2>{''.join(details)}
 <h2>Tes per modul</h2><table><tbody>{mods}</tbody></table>
 <footer>Dibuat oleh VULNEX v{VERSION} · hasil uji otomatis, verifikasi manual disarankan untuk temuan <i>suspected</i>.</footer>
-</div></body></html>"""
+</div><script>
+document.getElementById("q").addEventListener("input", function(e) {{
+  var v = e.target.value.toLowerCase();
+  document.querySelectorAll("#tbl tbody tr").forEach(function(tr) {{
+    tr.style.display = tr.textContent.toLowerCase().includes(v) ? "" : "none";
+  }});
+  document.querySelectorAll(".f").forEach(function(div) {{
+    div.style.display = div.textContent.toLowerCase().includes(v) ? "" : "none";
+  }});
+}});
+</script></body></html>"""
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(html_doc)
 
@@ -852,6 +995,10 @@ def parse_args(argv=None):
                     help="Header tambahan (ulang untuk banyak), mis -H 'X-Api-Key: abc'")
     ap.add_argument("-H", "--header-short", action="append", default=[], metavar="K:V", dest="header_short")
     ap.add_argument("--cookie", default=None, metavar="COOKIE", help="Cookie header penuh")
+    ap.add_argument("--fail-on", default="high", choices=["none", "info", "low", "medium", "high", "critical"], help="Exit code 2 jika ada temuan >= level ini (default: high)")
+    ap.add_argument("--login-user", default=None, metavar="USER", help="Auto-login username")
+    ap.add_argument("--login-pass", default=None, metavar="PASS", help="Auto-login password")
+    ap.add_argument("--plugins-dir", default="plugins", metavar="DIR", help="Direktori plugin Python (default: plugins)")
     ap.add_argument("--token", default=None, metavar="JWT", help="Bearer token (atau baca .workdir/token.txt)")
     ap.add_argument("--token-admin", default=None, metavar="JWT", help="Token kedua (admin) untuk diff BOLA/BAC")
     ap.add_argument("--proxy", default=None, metavar="URL", help="Proxy (mis http://127.0.0.1:8080 / socks5://..)")
@@ -880,6 +1027,15 @@ def parse_args(argv=None):
     ap.set_defaults(use_db=True)
     ap.add_argument("--compare", default=None, metavar="JSON",
                     help="Bandingkan hasil scan dengan laporan JSON sebelumnya (diff temuan baru/selesai)")
+    ap.add_argument("--no-ml", dest="ml", action="store_false",
+                    help="Matikan ML target prioritization & finding triage")
+    ap.set_defaults(ml=True)
+    ap.add_argument("--ml-filter-fp", action="store_true",
+                    help="Pisahkan temuan yang diprediksi likely-FP oleh ML dari daftar utama laporan")
+    ap.add_argument("--ml-model", default=None, metavar="FILE",
+                    help="Path file model ML JSON custom (default: .workdir/ml_model.json)")
+    ap.add_argument("--ml-train", action="store_true",
+                    help="Latih ulang model ML dari riwayat laporan JSON di .workdir/reports/")
     args = ap.parse_args(argv)
     if args.only_vuln:
         args.ports = False
@@ -980,6 +1136,15 @@ def _print_compare(old_path, current_merged):
 
 def main():
     args = parse_args()
+    if getattr(args, "ml_train", False):
+        _mpath = getattr(args, "ml_model", None) or ".workdir/ml_model.json"
+        _res = ml_mod.train_from_reports(model_path=_mpath)
+        console.print(
+            f"[cyan]ML Train:[/cyan] {_res['reports']} laporan dipindai | "
+            f"+{_res['tp_samples']} TP, +{_res['fp_samples']} FP -> {_mpath}"
+        )
+        if not getattr(args, "url", None) and not getattr(args, "target_list", None) and not getattr(args, "request", None):
+            return
     if getattr(args, "list_modules", False):
         desc = {
             "subdomain": "enumerasi subdomain + wildcard DNS + takeover",
@@ -1007,6 +1172,7 @@ def main():
             "oob": "blind SSRF/XXE/XSS via interactsh",
             "brute": "brute-force login (XFF rotation)",
             "extra": "Mass Assignment, Prototype Pollution, OAuth2/OIDC, WebSocket",
+            "ml": "ML target prioritization, anomaly detection & finding triage",
         }
         render_modules_table(ALL_MODULES, desc)
         return
@@ -1057,7 +1223,14 @@ def main():
         final_url, elapsed = run_scan(url, args)
         print_summary(final_url, elapsed)
         merged = merge_findings()
-        jpath, mpath, hpath, spath = save_report(final_url, {"duration": elapsed, "threads": args.threads})
+        jpath, mpath, hpath, spath = save_report(
+            final_url,
+            {
+                "duration": elapsed,
+                "threads": args.threads,
+                "ml_filter_fp": bool(getattr(args, "ml_filter_fp", False)),
+            },
+        )
         footer(final_url, jpath, mpath, hpath, spath)
         counts = severity_counts(merged=True)
         new_findings = []
@@ -1094,7 +1267,15 @@ def main():
             f"{stats['err']} error | {stats['bytes']} byte"
         )
 
-    if any_high:
+    fail_on = getattr(args, "fail_on", "high")
+    if fail_on != "none":
+        order = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+        thresh = order.get(fail_on, 3)
+        all_counts = severity_counts(merged=True)
+        trigger = any(all_counts.get(k, 0) > 0 for k, v in order.items() if v >= thresh)
+        if trigger:
+            sys.exit(2)
+    elif any_high:
         sys.exit(2)
 
 

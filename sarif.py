@@ -55,6 +55,8 @@ def build(url, rows, payload, version="3.0"):
         }
         if f.get("proof"):
             res["properties"]["proof"] = f["proof"]
+        if f.get("ml"):
+            res["properties"]["ml"] = f["ml"]
         results.append(res)
 
     return {
