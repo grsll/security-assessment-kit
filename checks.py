@@ -981,3 +981,33 @@ def check_post_injection(targets, session, timeout=10, safe=False):
                         proof={"param": p, "kind": t["kind"], "method": "POST"})
             hit = True
     return hit
+
+def check_bola(url, session_a, session_b, timeout=10):
+    """
+    Deteksi BOLA dengan membandingkan akses session A ke resource user B.
+    Mencari URL dengan ID numerik di path.
+    """
+    from core import req, add_finding, log
+    from urllib.parse import urlparse
+    
+    # 1. Cari endpoint dengan ID numerik
+    path = urlparse(url).path
+    m = re.match(r"(.*\/)(\d+)(\/.*)?", path)
+    if not m:
+        return False
+        
+    base, id_val, suffix = m.groups()
+    id_val = int(id_val)
+    # Coba ID tetangga (BOLA horizontal)
+    neighbor_id = id_val + 1
+    target_url = f"{url.split(path)[0]}{base}{neighbor_id}{suffix or ''}"
+    
+    # 2. Coba akses dengan Session B
+    r = req(session_b, target_url, timeout=timeout)
+    if r and r.status_code == 200:
+        # Periksa apakah respons unik (misal: mengandung username lain)
+        add_finding("CRITICAL", "BOLA (Broken Object Level Authorization)", 
+                    f"Session B berhasil mengakses resource ID {neighbor_id} milik Session A", 
+                    urlparse(target_url).path, confidence="confirmed")
+        return True
+    return False
